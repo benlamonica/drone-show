@@ -196,6 +196,9 @@ if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
       PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
       WIFI_SSID="${RTKPICO_WIFI_SSID}"
       WIFI_PASSWORD="${RTKPICO_WIFI_PASSWORD}")
+  if(DEFINED LIGHT_TEST_DUTY_PCT)   # e.g. -DLIGHT_TEST_DUTY_PCT=50 for a brighter self-test
+    target_compile_definitions(wifi_bridge PRIVATE LIGHT_TEST_DUTY_PCT=${LIGHT_TEST_DUTY_PCT})
+  endif()
   pico_add_extra_outputs(wifi_bridge)
 else()
   message(STATUS "wifi_bridge skipped: set RTKPICO_WIFI_SSID and RTKPICO_WIFI_PASSWORD")

@@ -286,8 +286,9 @@ static void wifi_poll(uint32_t now)
  * and only toggle. Build with -DLIGHT_TEST=0 to leave it out.
  *
  * Duty: the AL8860's soft-start is 0.1 ms (datasheet, no CTRL capacitor), so
- * at 400 Hz a 10 % pulse (250 us) spends most of its time at full current
- * where 5 % (125 us) would spend most of it ramping up.
+ * at 400 Hz a 5 % pulse (125 us) spends most of its time ramping up and gives
+ * less light than 5 % suggests. If a channel looks dead at 5 %, retest it at
+ * 10 % or more before blaming the hardware.
  *
  * Bench supplies: each string draws ~0.45 A from the pack while its pulse is
  * high. So that "all four" never stacks those (1.8 A against a 250 mA limit),
@@ -296,15 +297,16 @@ static void wifi_poll(uint32_t now)
  *   slice 4 B (blue)  high in [T - d, T)        inverted output
  *   slice 1 B (white) high in [T/2 - d, T/2)    inverted, counter starts at T/2
  *   slice 1 A (green) high in [T/2, T/2 + d)    normal, counter starts at T/2
- * With d <= T/4 (25 %) no two overlap. */
+ * With d <= T/4 (25 %) no two overlap; up to 50 % at most two are on at once
+ * (about 0.9 A from the supply in the all-on step). */
 #ifndef LIGHT_TEST
 #define LIGHT_TEST          1
 #endif
 #ifndef LIGHT_TEST_DUTY_PCT
-#define LIGHT_TEST_DUTY_PCT 10      /* 67 mA average per string: clearly on, not glaring */
+#define LIGHT_TEST_DUTY_PCT 5       /* dim; ~33 mA average per string at most */
 #endif
-#if LIGHT_TEST_DUTY_PCT > 25
-#error "LIGHT_TEST_DUTY_PCT above 25 makes the staggered pulses overlap"
+#if LIGHT_TEST_DUTY_PCT > 50
+#error "LIGHT_TEST_DUTY_PCT above 50 lets more than two strings be on at once"
 #endif
 #define LIGHT_TEST_STEP_MS  2000
 #define LIGHT_PWM_HZ        400     /* under 500 Hz keeps AL8860 dimming linear */
