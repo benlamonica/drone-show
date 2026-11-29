@@ -188,7 +188,7 @@ if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
       ${RTK_ROOT}/pico/port/mavlink_min.c
   )
   target_include_directories(wifi_bridge PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port)
-  target_link_libraries(wifi_bridge pico_stdlib hardware_uart hardware_irq
+  target_link_libraries(wifi_bridge pico_stdlib hardware_uart hardware_irq hardware_pwm
       pico_cyw43_arch_lwip_threadsafe_background)
   pico_enable_stdio_usb(wifi_bridge 1)
   pico_enable_stdio_uart(wifi_bridge 0)   # the UART is the flight controller link

@@ -101,7 +101,13 @@ zero and let the caster's RTCM 1005/1006 supply it.
 A separate firmware for a Pico W or Pico 2 W that forwards MAVLink between a
 flight controller UART and UDP port 14550. It has no RTK and no GPS injection.
 It uses the light controller's flight-controller pins, so it is the first stage
-of that board's firmware. It does not drive any lights yet.
+of that board's firmware. At power-up it runs a light self-test on the light
+controller's LED channels: red, green, blue, white, then all four, 2 s each at
+10 % (`LIGHT_TEST_DUTY_PCT`), then dark. A step that stays dark is a bad LED,
+driver or joint on that channel. The four channels' pulses are staggered so that
+only one string is on at a time, which keeps the all-on step within a 250 mA
+bench supply limit. On a bare Pico these GPIOs just toggle harmlessly; build
+with `-DLIGHT_TEST=0` to leave the test out. It does not follow show colours yet.
 
 The target is only built when the Wi-Fi network is given at configure time:
 

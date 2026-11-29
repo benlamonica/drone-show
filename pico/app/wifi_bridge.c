@@ -20,11 +20,13 @@
 *-----------------------------------------------------------------------------*/
 #include <stdio.h>
 #include "pico/stdlib.h"
+#include "hardware/clocks.h"
 #include "pico/binary_info.h"
 #include "pico/cyw43_arch.h"
 #include "hardware/uart.h"
 #include "hardware/irq.h"
 #include "hardware/gpio.h"
+#include "hardware/pwm.h"
 #include "lwip/udp.h"
 #include "lwip/ip.h"
 #include "lwip/ip_addr.h"
@@ -275,6 +277,83 @@ static void wifi_poll(uint32_t now)
     }
 }
 
+/* --- light self-test -------------------------------------------------------
+ * On the light controller, each colour is an AL8860 driver whose CTRL pin is
+ * PWMed through a 1k/10k divider: GPIO high = channel on. At power-up this
+ * runs red, green, blue, white, then all four, LIGHT_TEST_STEP_MS each, at
+ * LIGHT_TEST_DUTY_PCT, so a bad LED or driver joint shows up as a dark step.
+ * The bridge runs normally meanwhile. On a bare Pico these GPIOs are unused
+ * and only toggle. Build with -DLIGHT_TEST=0 to leave it out.
+ *
+ * Duty: the AL8860's soft-start is 0.1 ms (datasheet, no CTRL capacitor), so
+ * at 400 Hz a 10 % pulse (250 us) spends most of its time at full current
+ * where 5 % (125 us) would spend most of it ramping up.
+ *
+ * Bench supplies: each string draws ~0.45 A from the pack while its pulse is
+ * high. So that "all four" never stacks those (1.8 A against a 250 mA limit),
+ * the pulses are spread across the 2.5 ms period:
+ *   slice 4 A (red)   high in [0, d)            normal output
+ *   slice 4 B (blue)  high in [T - d, T)        inverted output
+ *   slice 1 B (white) high in [T/2 - d, T/2)    inverted, counter starts at T/2
+ *   slice 1 A (green) high in [T/2, T/2 + d)    normal, counter starts at T/2
+ * With d <= T/4 (25 %) no two overlap. */
+#ifndef LIGHT_TEST
+#define LIGHT_TEST          1
+#endif
+#ifndef LIGHT_TEST_DUTY_PCT
+#define LIGHT_TEST_DUTY_PCT 10      /* 67 mA average per string: clearly on, not glaring */
+#endif
+#if LIGHT_TEST_DUTY_PCT > 25
+#error "LIGHT_TEST_DUTY_PCT above 25 makes the staggered pulses overlap"
+#endif
+#define LIGHT_TEST_STEP_MS  2000
+#define LIGHT_PWM_HZ        400     /* under 500 Hz keeps AL8860 dimming linear */
+#define LIGHT_PWM_TOP       10000   /* counts per period (wrap + 1) */
+
+enum { LIGHT_R, LIGHT_G, LIGHT_B, LIGHT_W, LIGHT_N };
+static const uint light_pins[LIGHT_N] = { 8, 2, 9, 3 };
+
+static void light_set(int ch, uint32_t pct)
+{
+    uint pin = light_pins[ch];
+    uint32_t d = pct * LIGHT_PWM_TOP / 100;
+    /* An inverted (B) output is high once the counter reaches the level, so
+     * its pulse is the last d counts of the period; level TOP keeps it low. */
+    bool inverted = pwm_gpio_to_channel(pin) == PWM_CHAN_B;
+    pwm_set_gpio_level(pin, inverted ? LIGHT_PWM_TOP - d : d);
+}
+
+static void light_init(void)
+{
+    uint s1 = pwm_gpio_to_slice_num(2), s4 = pwm_gpio_to_slice_num(8);
+    pwm_config c = pwm_get_default_config();
+    pwm_config_set_clkdiv(&c, (float)clock_get_hz(clk_sys) / (LIGHT_PWM_HZ * LIGHT_PWM_TOP));
+    pwm_config_set_wrap(&c, LIGHT_PWM_TOP - 1);
+    pwm_config_set_output_polarity(&c, false, true);
+    pwm_init(s1, &c, false);
+    pwm_init(s4, &c, false);
+    for (int ch = 0; ch < LIGHT_N; ch++) {
+        light_set(ch, 0);
+        gpio_set_function(light_pins[ch], GPIO_FUNC_PWM);
+    }
+    pwm_set_counter(s1, LIGHT_PWM_TOP / 2);
+    pwm_set_counter(s4, 0);
+    pwm_set_mask_enabled((1u << s1) | (1u << s4));   /* start together, half a period apart */
+}
+
+static void light_test_update(uint32_t now)
+{
+    static int shown = -1;
+    int step = (int)(now / LIGHT_TEST_STEP_MS);    /* 0-3 one colour, 4 all, 5 off */
+    if (step > 5) step = 5;
+    if (step == shown) return;
+    shown = step;
+    for (int ch = 0; ch < LIGHT_N; ch++) {
+        bool on = step == ch || step == LIGHT_N;
+        light_set(ch, on ? LIGHT_TEST_DUTY_PCT : 0);
+    }
+}
+
 /* --- status ---------------------------------------------------------------- */
 static void led_update(uint32_t now)
 {
@@ -344,6 +423,9 @@ int main(void)
     bi_decl(bi_2pins_with_func(FC_RX_PIN, FC_TX_PIN, GPIO_FUNC_UART));
 
     stdio_init_all();
+#if LIGHT_TEST
+    light_init();
+#endif
     mav_parser_reset(&parser);
     fc_uart_init();
 
@@ -382,6 +464,9 @@ int main(void)
 
         wifi_poll(now);
         led_update(now);
+#if LIGHT_TEST
+        light_test_update(now);
+#endif
 
         if ((uint32_t)(now - status_at) >= STATUS_PERIOD_MS) {
             status_at = now;
