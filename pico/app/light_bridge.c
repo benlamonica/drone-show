@@ -91,7 +91,10 @@
 #define MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN 246
 #define MAV_PARAM_TYPE_INT16    4
 
-#define TEST_STEP_MS     250        /* start-up self-test: R, G, B, W            */
+#define TEST_STEP_MS     250        /* self-test: R, G, B, W                     */
+#ifndef LIGHT_BOOT_TEST
+#define LIGHT_BOOT_TEST  0          /* 1: also run the self-test at power-up     */
+#endif
 #define TEST_DUTY        0.05f
 
 #define RING_SIZE 8192              /* power of two */
@@ -889,9 +892,11 @@ int main(void)
 #endif
     cyw43_arch_lwip_end();
 
+#if LIGHT_BOOT_TEST
     test_running = true;               /* short self-test: R, G, B, W at 5 % */
     test_start_ms = now_ms();
     light_src = SRC_TEST;
+#endif
 
     uint32_t hello_at = 0, rssi_at = 0, print_at = 0;
     mav_parser_t parser;

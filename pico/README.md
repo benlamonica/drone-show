@@ -310,9 +310,12 @@ Saving is refused while the FC reports armed. There is no authentication:
 anyone on the show network can change colours, calibration and ids. Keep the
 show network closed (WPA2, no guest access).
 
-The start-up self-test shows red, green, blue and white for 0.25 s each at
-5 % duty. The LED pins are driven low from a constructor before `main()`, and
-the PWM slices are fully configured before the pins are handed to them.
+The self-test (the web page's button, or `POST /api/test`) shows red, green,
+blue and white for 0.25 s each at 5 % duty. It doesn't run at power-up unless
+the firmware is built with `LIGHT_BOOT_TEST=1`: at 5 % only the white step is
+visible, and it looked like a stray flash. The LED pins are driven low from a
+constructor before `main()`, and the PWM slices are fully configured before
+the pins are handed to them.
 
 ### Networks with 40 or more drones
 
