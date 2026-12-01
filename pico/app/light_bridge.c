@@ -1,0 +1,947 @@
+/*------------------------------------------------------------------------------
+* light_bridge.c : flight firmware for the light controller
+*
+*   ground (UDP 14550, Wi-Fi) <-> light bridge <-> ArduPilot (UART0, 460800)
+*
+*   - Forwards MAVLink both ways. Traffic addressed to other drones is dropped
+*     before the UART; untargeted traffic (RTCM, heartbeats) always passes.
+*   - Consumes light commands and drives the four LED channels:
+*       LED_CONTROL (#186) from the ground, addressed to us or to all
+*       DEBUG_VECT "rgb" from the FC (Skybrush show firmware)
+*       the web page (http://<ip>/)
+*   - Owns the drone's MAVLink system id: stored here, written to the FC's
+*     MAV_SYSID (or SYSID_THISMAV) and applied by rebooting the FC, only while
+*     it is disarmed.
+*   - Speaks for itself as component 25 (MAV_COMP_ID_USER1) with the same
+*     system id: a heartbeat, LEDTEMP / LEDPWR / LEDDRT named values and
+*     STATUSTEXT warnings when temperature derating starts or cuts the LEDs.
+*   - Announces itself to the other light controllers (UDP 14560) so id
+*     clashes show up on the web page and the status LED.
+*
+* GP0 = UART0 TX to the FC, GP1 = UART0 RX from the FC. See pico/README.md.
+*-----------------------------------------------------------------------------*/
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include "pico/stdlib.h"
+#include "pico/binary_info.h"
+#include "pico/cyw43_arch.h"
+#include "hardware/uart.h"
+#include "hardware/irq.h"
+#include "hardware/gpio.h"
+#include "hardware/sync.h"
+#include "lwip/udp.h"
+#include "lwip/ip.h"
+#include "lwip/ip_addr.h"
+#include "lwip/netif.h"
+#include "lwip/pbuf.h"
+#if LWIP_MDNS_RESPONDER
+#include "lwip/apps/mdns.h"
+#endif
+#include "cyw43.h"
+
+#include "mavlink_min.h"
+#include "mav_route.h"
+#include "light_model.h"
+#include "light_pwm.h"
+#include "light_cfg.h"
+#include "http_srv.h"
+
+#if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD)
+#error "Configure with -DRTKPICO_WIFI_SSID=... -DRTKPICO_WIFI_PASSWORD=..."
+#endif
+#ifndef LIGHT_FW_VERSION
+#define LIGHT_FW_VERSION "dev"
+#endif
+
+/* --- wiring and protocol --------------------------------------------------- */
+#define FC_UART          uart0
+#define FC_UART_IRQ      UART0_IRQ
+#define FC_TX_PIN        0
+#define FC_RX_PIN        1
+#ifndef FC_BAUD
+#define FC_BAUD          460800
+#endif
+
+#define MAVLINK_UDP_PORT 14550
+#define HELLO_PORT       14560
+#define HTTP_PORT        80
+#define GCS_TIMEOUT_MS   10000      /* ground stations heartbeat at 1 Hz        */
+#define FC_TIMEOUT_MS    3000
+#define SHOW_TIMEOUT_MS  2000       /* Skybrush stream stops -> go dark          */
+#define HELLO_PERIOD_MS  2000
+#define FLEET_MAX        64
+#define FLEET_EXPIRE_MS  10000
+
+#define OUR_COMPID       25         /* MAV_COMP_ID_USER1                         */
+#define MAV_TYPE_ONBOARD_CONTROLLER 18
+#define MAV_AUTOPILOT_INVALID       8
+#define MAV_STATE_ACTIVE            4
+#define MAV_MODE_FLAG_SAFETY_ARMED  128
+
+#define MSG_PARAM_VALUE        22
+#define MSG_PARAM_SET          23
+#define MSG_COMMAND_LONG       76
+#define MSG_NAMED_VALUE_FLOAT 251
+#define MSG_STATUSTEXT        253
+#define CRC_PARAM_SET         168
+#define CRC_COMMAND_LONG      152
+#define CRC_NAMED_VALUE_FLOAT 170
+#define CRC_STATUSTEXT         83
+#define MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN 246
+#define MAV_PARAM_TYPE_INT16    4
+
+#define TEST_STEP_MS     250        /* start-up self-test: R, G, B, W            */
+#define TEST_DUTY        0.05f
+
+#define RING_SIZE 8192              /* power of two */
+
+/* --- rings ------------------------------------------------------------------ */
+typedef struct { uint8_t buf[RING_SIZE]; volatile uint32_t head, tail; } ring_t;
+static inline uint32_t ring_used(const ring_t *r) { return (r->head - r->tail) & (RING_SIZE - 1); }
+static inline uint32_t ring_free(const ring_t *r) { return RING_SIZE - 1 - ring_used(r); }
+static inline void ring_put(ring_t *r, uint8_t b)
+{
+    r->buf[r->head] = b;
+    r->head = (r->head + 1) & (RING_SIZE - 1);
+}
+static inline bool ring_get(ring_t *r, uint8_t *b)
+{
+    uint32_t t = r->tail;
+    if (t == r->head) return false;
+    *b = r->buf[t];
+    r->tail = (t + 1) & (RING_SIZE - 1);
+    return true;
+}
+static ring_t from_fc;       /* UART IRQ -> main loop */
+static ring_t to_fc;         /* lwIP callback and main loop -> main loop */
+
+/* Whole frames or nothing. Called from lwIP's context; the main loop wraps its
+ * own calls in an interrupt-off section so the two producers never interleave. */
+static bool to_fc_push(const uint8_t *d, uint16_t n)
+{
+    if (ring_free(&to_fc) < n) return false;
+    for (uint16_t i = 0; i < n; i++) ring_put(&to_fc, d[i]);
+    return true;
+}
+static bool to_fc_push_main(const uint8_t *d, uint16_t n)
+{
+    uint32_t s = save_and_disable_interrupts();
+    bool ok = to_fc_push(d, n);
+    restore_interrupts(s);
+    return ok;
+}
+
+/* --- state ------------------------------------------------------------------- */
+static light_cfg_t   cfg;
+static light_model_t model;
+static uint8_t       mac[6];
+static char          mac_str[18], hostname[24];
+static mav_tx_t      tx;
+
+typedef enum { SRC_NONE, SRC_SHOW, SRC_GCS, SRC_WEB, SRC_TEST } light_src_t;
+static const char *const SRC_NAME[] = { "none", "Skybrush (FC)", "LED_CONTROL", "web page", "self-test" };
+static light_src_t   light_src;
+static uint32_t      show_last_ms, test_start_ms, web_last_ms;
+#define WEB_HOLD_MS     30000      /* web colour wins over the show this long */
+static bool          test_running;
+
+/* commands handed from lwIP's context to the main loop */
+static volatile uint32_t pend_seq;
+static light_cmd_t       pend_cmd;
+static volatile light_src_t pend_src;
+static uint32_t          applied_seq;
+static volatile bool     pend_test, pend_cal, pend_cal_save, pend_sysid;
+static light_cal_t       pend_cal_val;
+static volatile uint8_t  pend_sysid_val;
+static const char       *save_status = "";
+
+/* flight controller */
+static uint8_t  fc_sysid;
+static bool     fc_armed;
+static uint32_t fc_hb_ms;
+static bool     fc_seen;
+static float    fc_param_val = -1;
+static char     fc_param_name[17];
+static uint32_t fc_param_ms;
+
+/* ground station (guarded by the lwIP lock) */
+static struct udp_pcb *pcb, *hello_pcb;
+static ip_addr_t gcs_ip;
+static u16_t     gcs_port;
+static bool      have_gcs;
+static uint32_t  gcs_rx_ms;
+
+/* fleet (written from lwIP's context, read by the HTTP handler in the same
+ * context, and by the main loop under the lock) */
+typedef struct {
+    uint8_t  mac[6], sysid, fc_sysid;
+    bool     assigned, used;
+    ip_addr_t ip;
+    char     host[17];
+    uint32_t seen_ms;
+} peer_t;
+static peer_t fleet[FLEET_MAX];
+
+/* Wi-Fi */
+typedef enum { WIFI_JOINING, WIFI_UP, WIFI_BACKOFF } wifi_state_t;
+static wifi_state_t wifi_state = WIFI_BACKOFF;
+static int      link_status;
+static uint32_t join_start_ms, retry_at_ms, backoff_ms = 1000;
+static int32_t  rssi;
+static char     ip_str[16] = "-";
+
+/* sysid sync */
+typedef enum { SYNC_IDLE, SYNC_WAIT_VALUE, SYNC_REBOOTING, SYNC_FAILED } sync_state_t;
+static sync_state_t sync_state;
+static int      sync_name, sync_attempts;
+static uint32_t sync_t0;
+static const char *sync_status = "starting";
+static const char *const SYSID_PARAMS[] = { "MAV_SYSID", "SYSID_THISMAV" };
+
+/* counters */
+static volatile uint32_t fc_rx_bytes, fc_rx_dropped;
+static volatile uint32_t net_rx_dgrams, net_rx_ignored, net_to_fc, net_to_fc_full, net_dropped_other;
+static uint32_t fc_frames, fc_to_net, fc_lights;
+static volatile uint32_t last_traffic_ms;
+
+static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
+
+/* --- UART ------------------------------------------------------------------- */
+static void on_uart_rx(void)
+{
+    while (uart_is_readable(FC_UART)) {
+        uint8_t c = (uint8_t)uart_get_hw(FC_UART)->dr;
+        fc_rx_bytes++;
+        if (ring_free(&from_fc)) ring_put(&from_fc, c); else fc_rx_dropped++;
+    }
+}
+
+static void fc_uart_init(void)
+{
+    uart_init(FC_UART, FC_BAUD);
+    gpio_set_function(FC_TX_PIN, GPIO_FUNC_UART);
+    gpio_set_function(FC_RX_PIN, GPIO_FUNC_UART);
+    gpio_pull_up(FC_RX_PIN);
+    uart_set_hw_flow(FC_UART, false, false);
+    uart_set_format(FC_UART, 8, 1, UART_PARITY_NONE);
+    uart_set_fifo_enabled(FC_UART, true);
+    irq_set_exclusive_handler(FC_UART_IRQ, on_uart_rx);
+    irq_set_enabled(FC_UART_IRQ, true);
+    uart_set_irq_enables(FC_UART, true, false);
+}
+
+/* --- network ------------------------------------------------------------------ */
+static void subnet_broadcast(ip_addr_t *a)
+{
+    ip_addr_set_ip4_u32(a, ip4_addr_get_u32(netif_ip4_addr(netif_default)) |
+                           ~ip4_addr_get_u32(netif_ip4_netmask(netif_default)));
+}
+
+static bool gcs_live(uint32_t now)
+{
+    return have_gcs && (uint32_t)(now - gcs_rx_ms) < GCS_TIMEOUT_MS;
+}
+
+/* Send one frame to the ground. Without a known ground station only
+ * heartbeats are broadcast: with 40 drones, broadcast goes out at basic rates
+ * and sustained broadcast traffic would fill the air. Caller holds the lock. */
+static void net_send_locked(const uint8_t *d, uint16_t n, bool heartbeat, uint32_t now)
+{
+    ip_addr_t dst;
+    u16_t port;
+    if (wifi_state != WIFI_UP || !pcb) return;
+    if (gcs_live(now)) { dst = gcs_ip; port = gcs_port; }
+    else if (heartbeat) { subnet_broadcast(&dst); port = MAVLINK_UDP_PORT; }
+    else return;
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, n, PBUF_RAM);
+    if (!p) return;
+    pbuf_take(p, d, n);
+    if (udp_sendto(pcb, p, &dst, port) == ERR_OK) fc_to_net++;
+    pbuf_free(p);
+}
+
+static void net_send(const uint8_t *d, uint16_t n, bool heartbeat, uint32_t now)
+{
+    cyw43_arch_lwip_begin();
+    net_send_locked(d, n, heartbeat, now);
+    cyw43_arch_lwip_end();
+}
+
+static uint8_t dgram[1600];
+
+/* Runs in lwIP's context with the lock held. */
+static void on_udp(void *arg, struct udp_pcb *pcb_, struct pbuf *p, const ip_addr_t *addr, u16_t port)
+{
+    (void)arg; (void)pcb_;
+    if (!p) return;
+    /* Every drone broadcasts heartbeats here; only unicast is ground traffic. */
+    if (ip_addr_isbroadcast(ip_current_dest_addr(), ip_current_netif()) || p->tot_len > sizeof(dgram)) {
+        net_rx_ignored++;
+        pbuf_free(p);
+        return;
+    }
+    uint16_t len = pbuf_copy_partial(p, dgram, p->tot_len, 0), off = 0;
+    bool any = false;
+    pbuf_free(p);
+
+    while (off < len) {
+        uint16_t fl = mavr_frame_len(dgram + off, (uint16_t)(len - off));
+        if (!fl) { off++; continue; }
+        if (off + fl > len) break;
+        const uint8_t *f = dgram + off;
+        light_cmd_t cmd;
+        any = true;
+        switch (mavr_from_ground(f, fl, cfg.sysid, fc_sysid, &cmd)) {
+        case MAVR_FORWARD:
+            if (to_fc_push(f, fl)) net_to_fc++; else net_to_fc_full++;
+            break;
+        case MAVR_LIGHT:
+            pend_cmd = cmd;
+            pend_src = SRC_GCS;
+            pend_seq++;
+            break;
+        case MAVR_DROP:   net_dropped_other++; break;
+        case MAVR_IGNORE: break;
+        }
+        off += fl;
+    }
+    if (!any) { net_rx_ignored++; return; }
+    ip_addr_copy(gcs_ip, *addr);
+    gcs_port  = port;
+    have_gcs  = true;
+    gcs_rx_ms = now_ms();
+    net_rx_dgrams++;
+    last_traffic_ms = gcs_rx_ms;
+}
+
+/* --- fleet announcements ------------------------------------------------------ */
+typedef struct __attribute__((packed)) {
+    char    magic[4];         /* "LBH1" */
+    uint8_t mac[6];
+    uint8_t sysid, assigned, fc_sysid, flags;
+    char    host[16];
+} hello_t;
+
+static void on_hello(void *arg, struct udp_pcb *pcb_, struct pbuf *p, const ip_addr_t *addr, u16_t port)
+{
+    (void)arg; (void)pcb_; (void)port;
+    hello_t h;
+    if (!p) return;
+    if (p->tot_len != sizeof(h) || pbuf_copy_partial(p, &h, sizeof(h), 0) != sizeof(h) ||
+        memcmp(h.magic, "LBH1", 4) || !memcmp(h.mac, mac, 6)) {
+        pbuf_free(p);
+        return;
+    }
+    pbuf_free(p);
+    uint32_t t = now_ms();
+    peer_t *slot = NULL, *oldest = &fleet[0];
+    for (int i = 0; i < FLEET_MAX; i++) {
+        if (fleet[i].used && !memcmp(fleet[i].mac, h.mac, 6)) { slot = &fleet[i]; break; }
+        if (!fleet[i].used && !slot) slot = &fleet[i];
+        if (fleet[i].seen_ms < oldest->seen_ms) oldest = &fleet[i];
+    }
+    if (!slot) slot = oldest;
+    memcpy(slot->mac, h.mac, 6);
+    slot->sysid = h.sysid;
+    slot->assigned = h.assigned;
+    slot->fc_sysid = h.fc_sysid;
+    ip_addr_copy(slot->ip, *addr);
+    memcpy(slot->host, h.host, 16);
+    slot->host[16] = 0;
+    slot->seen_ms = t;
+    slot->used = true;
+}
+
+static void send_hello(void)
+{
+    hello_t h;
+    ip_addr_t dst;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, "LBH1", 4);
+    memcpy(h.mac, mac, 6);
+    h.sysid = cfg.sysid;
+    h.assigned = cfg.assigned;
+    h.fc_sysid = fc_seen ? fc_sysid : 0;
+    strncpy(h.host, hostname, sizeof(h.host));
+    cyw43_arch_lwip_begin();
+    if (wifi_state == WIFI_UP && hello_pcb) {
+        struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, sizeof(h), PBUF_RAM);
+        if (p) {
+            pbuf_take(p, &h, sizeof(h));
+            subnet_broadcast(&dst);
+            udp_sendto(hello_pcb, p, &dst, HELLO_PORT);
+            pbuf_free(p);
+        }
+    }
+    cyw43_arch_lwip_end();
+}
+
+/* Another live light controller using our id, or NULL. Caller holds the lock. */
+static const peer_t *conflict_locked(uint32_t t)
+{
+    for (int i = 0; i < FLEET_MAX; i++) {
+        if (!fleet[i].used || (uint32_t)(t - fleet[i].seen_ms) > FLEET_EXPIRE_MS) continue;
+        if (fleet[i].sysid == cfg.sysid) return &fleet[i];
+    }
+    return NULL;
+}
+
+/* --- frames we originate ------------------------------------------------------ */
+static void send_ours(uint32_t msgid, uint8_t crc, const uint8_t *pay, uint16_t n,
+                      bool to_ground, bool to_fc, uint32_t now)
+{
+    uint8_t f[MAVLINK_MAX_FRAME];
+    uint16_t fl;
+    tx.sysid = cfg.sysid;
+    tx.compid = OUR_COMPID;
+    fl = mav_pack(&tx, f, msgid, crc, pay, n);
+    if (to_ground) net_send(f, fl, msgid == MAVLINK_MSG_HEARTBEAT, now);
+    if (to_fc) to_fc_push_main(f, fl);
+}
+
+static void send_named_float(const char *name, float v, uint32_t now)
+{
+    uint8_t p[18] = {0};
+    memcpy(p, &now, 4);
+    memcpy(p + 4, &v, 4);
+    strncpy((char *)p + 8, name, 10);
+    send_ours(MSG_NAMED_VALUE_FLOAT, CRC_NAMED_VALUE_FLOAT, p, sizeof(p), true, true, now);
+}
+
+static void send_statustext(uint8_t severity, const char *text, uint32_t now)
+{
+    uint8_t p[54] = {0};
+    p[0] = severity;
+    strncpy((char *)p + 1, text, 50);
+    send_ours(MSG_STATUSTEXT, CRC_STATUSTEXT, p, sizeof(p), true, true, now);
+}
+
+static void send_heartbeat(uint32_t now)
+{
+    uint8_t p[9];
+    uint16_t n = mav_build_heartbeat(p, MAV_TYPE_ONBOARD_CONTROLLER, MAV_AUTOPILOT_INVALID,
+                                     0, 0, MAV_STATE_ACTIVE);
+    send_ours(MAVLINK_MSG_HEARTBEAT, MAVLINK_CRC_HEARTBEAT, p, n, true, false, now);
+}
+
+static void send_param_set(const char *name, float value, uint32_t now)
+{
+    uint8_t p[23] = {0};
+    memcpy(p, &value, 4);
+    p[4] = fc_sysid;
+    p[5] = 1;                           /* MAV_COMP_ID_AUTOPILOT1 */
+    strncpy((char *)p + 6, name, 16);
+    p[22] = MAV_PARAM_TYPE_INT16;
+    send_ours(MSG_PARAM_SET, CRC_PARAM_SET, p, sizeof(p), false, true, now);
+}
+
+static void send_reboot(uint32_t now)
+{
+    uint8_t p[33] = {0};
+    float one = 1.0f;
+    uint16_t cmd = MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN;
+    memcpy(p, &one, 4);                 /* param1 = 1: reboot the autopilot */
+    memcpy(p + 28, &cmd, 2);
+    p[30] = fc_sysid;
+    p[31] = 1;
+    send_ours(MSG_COMMAND_LONG, CRC_COMMAND_LONG, p, sizeof(p), false, true, now);
+}
+
+/* --- flight controller traffic -------------------------------------------------- */
+static void handle_fc_frame(const uint8_t *f, uint16_t len, uint32_t now)
+{
+    uint32_t id = mavr_msgid(f);
+    light_cmd_t cmd;
+
+    fc_frames++;
+    if (id == MAVLINK_MSG_HEARTBEAT && mav_frame_compid(f) == 1) {
+        fc_sysid = mav_frame_sysid(f);
+        fc_armed = (mavr_u8(f, 6) & MAV_MODE_FLAG_SAFETY_ARMED) != 0;   /* base_mode */
+        fc_hb_ms = now;
+        fc_seen  = true;
+    } else if (id == MSG_PARAM_VALUE) {
+        /* param_value f32 0, count 4, index 6, param_id[16] 8, type 24 */
+        uint8_t pl[24];
+        for (int i = 0; i < 24; i++) pl[i] = mavr_u8(f, i);
+        memcpy(&fc_param_val, pl, 4);
+        memcpy(fc_param_name, pl + 8, 16);
+        fc_param_name[16] = 0;
+        fc_param_ms = now;
+    } else if (mavr_parse_debug_vect_rgb(f, &cmd)) {
+        /* The show firmware's light stream is for us, not for the ground. */
+        cmd.fade_ms = 0;
+        bool web_hold = light_src == SRC_WEB && (uint32_t)(now - web_last_ms) < WEB_HOLD_MS;
+        if (!web_hold && light_src != SRC_TEST) {
+            lm_command(&model, &cmd, now);
+            light_src = SRC_SHOW;
+        }
+        show_last_ms = now;
+        fc_lights++;
+        return;
+    }
+    net_send(f, len, id == MAVLINK_MSG_HEARTBEAT, now);
+    last_traffic_ms = now;
+}
+
+/* --- system id sync ------------------------------------------------------------- */
+static void sysid_sync(uint32_t now)
+{
+    bool fc_fresh = fc_seen && (uint32_t)(now - fc_hb_ms) < FC_TIMEOUT_MS;
+
+    if (!cfg.assigned) { sync_status = "not assigned: FC left alone"; return; }
+    if (sync_state == SYNC_FAILED) return;
+    if (sync_state == SYNC_REBOOTING) {
+        if (fc_fresh && fc_sysid == cfg.sysid) { sync_state = SYNC_IDLE; sync_attempts = 0; }
+        else if ((uint32_t)(now - sync_t0) > 25000) { sync_state = SYNC_IDLE; sync_attempts++; }
+        else { sync_status = "FC rebooting"; return; }
+    }
+    if (!fc_fresh) { sync_status = "no FC heartbeat"; return; }
+    if (fc_sysid == cfg.sysid) { sync_status = "in sync"; sync_state = SYNC_IDLE; sync_attempts = 0; return; }
+    if (fc_armed) { sync_status = "FC armed: will apply after disarm"; sync_state = SYNC_IDLE; return; }
+    if (sync_attempts >= 3) {
+        sync_state = SYNC_FAILED;
+        sync_status = "FAILED: FC did not accept MAV_SYSID / SYSID_THISMAV";
+        return;
+    }
+
+    switch (sync_state) {
+    case SYNC_IDLE:
+        fc_param_ms = 0;
+        send_param_set(SYSID_PARAMS[sync_name], (float)cfg.sysid, now);
+        sync_t0 = now;
+        sync_state = SYNC_WAIT_VALUE;
+        sync_status = "setting FC id";
+        break;
+    case SYNC_WAIT_VALUE:
+        if (fc_param_ms && !strcmp(fc_param_name, SYSID_PARAMS[sync_name]) &&
+            lroundf(fc_param_val) == cfg.sysid) {
+            send_reboot(now);
+            sync_t0 = now;
+            sync_state = SYNC_REBOOTING;
+            sync_status = "FC rebooting";
+        } else if ((uint32_t)(now - sync_t0) > 1500) {
+            sync_name ^= 1;                    /* try the other parameter name */
+            if (sync_name == 0) sync_attempts++;
+            sync_state = SYNC_IDLE;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* --- Wi-Fi ------------------------------------------------------------------- */
+static void wifi_backoff(uint32_t now)
+{
+    wifi_state = WIFI_BACKOFF;
+    retry_at_ms = now + backoff_ms;
+    backoff_ms = backoff_ms * 2 > 16000 ? 16000 : backoff_ms * 2;
+}
+
+static void wifi_poll(uint32_t now)
+{
+    static uint32_t polled;
+    if ((uint32_t)(now - polled) >= 250) {
+        polled = now;
+        cyw43_arch_lwip_begin();
+        link_status = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+        cyw43_arch_lwip_end();
+    }
+    switch (wifi_state) {
+    case WIFI_UP:
+        if (link_status != CYW43_LINK_UP) wifi_backoff(now);
+        break;
+    case WIFI_JOINING:
+        if (link_status == CYW43_LINK_UP) {
+            wifi_state = WIFI_UP;
+            backoff_ms = 1000;
+            cyw43_arch_lwip_begin();
+            ip4addr_ntoa_r(netif_ip4_addr(netif_default), ip_str, sizeof(ip_str));
+            cyw43_arch_lwip_end();
+        } else if (link_status < 0 || (uint32_t)(now - join_start_ms) > 20000) {
+            wifi_backoff(now);
+        }
+        break;
+    case WIFI_BACKOFF:
+        if ((int32_t)(now - retry_at_ms) >= 0) {
+            cyw43_arch_lwip_begin();
+            int r = cyw43_arch_wifi_connect_async(WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_AES_PSK);
+            cyw43_arch_lwip_end();
+            if (r) { wifi_backoff(now); break; }
+            wifi_state = WIFI_JOINING;
+            join_start_ms = now;
+            link_status = CYW43_LINK_DOWN;
+        }
+        break;
+    }
+}
+
+static void make_hostname(void)
+{
+    if (cfg.assigned) snprintf(hostname, sizeof(hostname), "light%u", cfg.sysid);
+    else snprintf(hostname, sizeof(hostname), "light-%02x%02x%02x", mac[3], mac[4], mac[5]);
+}
+
+/* --- web API (lwIP context) ------------------------------------------------------ */
+extern const char light_page[];
+extern const unsigned light_page_len;
+
+#define J(...) do { if (n < max) n += snprintf(out + n, (size_t)(max - n), __VA_ARGS__); } while (0)
+
+static void api_state(char *out, int max)
+{
+    int n = 0;
+    uint32_t t = now_ms();
+    bool ntc_ok;
+    float temp = light_sense_temp_c(&ntc_ok);
+    bool fc_fresh = fc_seen && (uint32_t)(t - fc_hb_ms) < FC_TIMEOUT_MS;
+    const peer_t *c = conflict_locked(t);
+    char gcs[24] = "";
+    if (gcs_live(t)) {
+        char a[16];
+        ip4addr_ntoa_r(ip_2_ip4(&gcs_ip), a, sizeof(a));
+        snprintf(gcs, sizeof(gcs), "%s:%u", a, gcs_port);
+    }
+    J("{\"fw\":\"%s\",\"hostname\":\"%s\",\"mac\":\"%s\",\"ip\":\"%s\",\"rssi\":%ld,",
+      LIGHT_FW_VERSION, hostname, mac_str, ip_str, (long)rssi);
+    J("\"sysid\":%u,\"assigned\":%s,\"sync\":\"%s\",\"save\":\"%s\",", cfg.sysid,
+      cfg.assigned ? "true" : "false", sync_status, save_status);
+    J("\"conflict\":\"%s\",", c ? c->host : "");
+    J("\"fc\":{\"seen\":%s,\"sysid\":%u,\"armed\":%s},\"gcs\":\"%s\",",
+      fc_fresh ? "true" : "false", fc_sysid, fc_armed ? "true" : "false", gcs);
+    J("\"source\":\"%s\",\"temp_c\":%.2f,\"ntc_ok\":%s,\"vbat\":%.2f,", SRC_NAME[light_src],
+      (double)temp, ntc_ok ? "true" : "false", (double)light_sense_vbat());
+    J("\"derate\":%.3f,\"cap\":%.3f,\"req_w\":%.3f,\"out_w\":%.3f,\"avg_w\":%.3f,",
+      (double)model.derate, (double)model.cap, (double)model.req_w, (double)model.out_w, (double)model.avg_w);
+    J("\"duty\":[%.4f,%.4f,%.4f,%.4f],", (double)model.duty[0], (double)model.duty[1],
+      (double)model.duty[2], (double)model.duty[3]);
+    J("\"cal\":{\"r\":%.3f,\"g\":%.3f,\"b\":%.3f,\"w\":%.3f,\"mix\":%.3f,\"budget\":%.2f},",
+      (double)cfg.cal.gain[0], (double)cfg.cal.gain[1], (double)cfg.cal.gain[2], (double)cfg.cal.gain[3],
+      (double)cfg.cal.white_mix, (double)cfg.cal.budget_w);
+    J("\"counters\":{\"fc_rx\":%lu,\"fc_frames\":%lu,\"to_ground\":%lu,\"ground_dgrams\":%lu,"
+      "\"to_fc\":%lu,\"to_fc_full\":%lu,\"other_drones\":%lu,\"fc_rx_dropped\":%lu},",
+      (unsigned long)fc_rx_bytes, (unsigned long)fc_frames, (unsigned long)fc_to_net,
+      (unsigned long)net_rx_dgrams, (unsigned long)net_to_fc, (unsigned long)net_to_fc_full,
+      (unsigned long)net_dropped_other, (unsigned long)fc_rx_dropped);
+    J("\"fleet\":[");
+    bool first = true;
+    for (int i = 0; i < FLEET_MAX; i++) {
+        const peer_t *p = &fleet[i];
+        char a[16];
+        if (!p->used || (uint32_t)(t - p->seen_ms) > FLEET_EXPIRE_MS) continue;
+        if (max - n < 200) break;                 /* keep the JSON valid */
+        ip4addr_ntoa_r(ip_2_ip4(&p->ip), a, sizeof(a));
+        J("%s{\"sysid\":%u,\"assigned\":%s,\"host\":\"%s\",\"ip\":\"%s\","
+          "\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"fc\":%u}",
+          first ? "" : ",", p->sysid, p->assigned ? "true" : "false", p->host, a,
+          p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5], p->fc_sysid);
+        first = false;
+    }
+    J("]}");
+}
+
+static bool fc_armed_now(void)
+{
+    return fc_seen && fc_armed && (uint32_t)(now_ms() - fc_hb_ms) < FC_TIMEOUT_MS;
+}
+
+static void on_http(const char *method, const char *path, const char *params,
+                    http_resp_t *r, char *out, int max)
+{
+    bool post = !strcmp(method, "POST");
+    if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
+        r->ctype = "text/html; charset=utf-8";
+        r->body = light_page;
+        r->len = (int)light_page_len;
+        r->is_static = true;
+    } else if (!strcmp(path, "/api/state")) {
+        api_state(out, max);
+    } else if (post && !strcmp(path, "/api/led")) {
+        long v;
+        light_cmd_t c = {0};
+        if (http_param_int(params, "r", &v)) c.r = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        if (http_param_int(params, "g", &v)) c.g = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        if (http_param_int(params, "b", &v)) c.b = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        if (http_param_int(params, "w", &v)) { c.w = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); c.has_w = true; }
+        if (http_param_int(params, "fade", &v)) c.fade_ms = (uint16_t)(v < 0 ? 0 : v > 60000 ? 60000 : v);
+        pend_cmd = c;
+        pend_src = SRC_WEB;
+        pend_seq++;
+        snprintf(out, (size_t)max, "{\"ok\":true}");
+    } else if (post && !strcmp(path, "/api/cal")) {
+        light_cal_t c = cfg.cal;
+        float v;
+        const char *k[LM_N] = { "r", "g", "b", "w" };
+        for (int i = 0; i < LM_N; i++)
+            if (http_param_float(params, k[i], &v)) c.gain[i] = fminf(fmaxf(v / 100.0f, 0.0f), 1.0f);
+        if (http_param_float(params, "mix", &v)) c.white_mix = fminf(fmaxf(v / 100.0f, 0.0f), 1.0f);
+        if (http_param_float(params, "budget", &v)) c.budget_w = fminf(fmaxf(v, 0.5f), 15.0f);
+        long save = 0;
+        http_param_int(params, "save", &save);
+        if (save && fc_armed_now()) {
+            r->status = 409;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"FC is armed\"}");
+            return;
+        }
+        pend_cal_val = c;
+        pend_cal_save = save != 0;
+        pend_cal = true;
+        snprintf(out, (size_t)max, "{\"ok\":true}");
+    } else if (post && !strcmp(path, "/api/sysid")) {
+        long id = 0;
+        if (!http_param_int(params, "id", &id) || id < 1 || id > 250) {
+            r->status = 400;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"id must be 1-250\"}");
+        } else if (fc_armed_now()) {
+            r->status = 409;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"FC is armed\"}");
+        } else {
+            pend_sysid_val = (uint8_t)id;
+            pend_sysid = true;
+            snprintf(out, (size_t)max, "{\"ok\":true}");
+        }
+    } else if (post && !strcmp(path, "/api/test")) {
+        pend_test = true;
+        snprintf(out, (size_t)max, "{\"ok\":true}");
+    } else {
+        r->status = 404;
+        snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"not found\"}");
+    }
+}
+
+/* --- main-loop services ------------------------------------------------------------ */
+static void save_config(void)
+{
+    if (fc_armed_now()) { save_status = "not saved: FC armed"; return; }
+    save_status = light_cfg_save(&cfg) ? "saved" : "FAILED to save";
+}
+
+static void apply_pending(uint32_t now)
+{
+    if (pend_seq != applied_seq) {
+        uint32_t s = save_and_disable_interrupts();
+        light_cmd_t c = pend_cmd;
+        light_src_t src = pend_src;
+        applied_seq = pend_seq;
+        restore_interrupts(s);
+        test_running = false;
+        lm_command(&model, &c, now);
+        light_src = src;
+        if (src == SRC_WEB) web_last_ms = now;
+    }
+    if (pend_test) {
+        pend_test = false;
+        test_running = true;
+        test_start_ms = now;
+        light_src = SRC_TEST;
+    }
+    if (pend_cal) {
+        pend_cal = false;
+        cfg.cal = pend_cal_val;
+        lm_set_cal(&model, &cfg.cal);
+        if (pend_cal_save) save_config();
+    }
+    if (pend_sysid) {
+        pend_sysid = false;
+        cfg.sysid = pend_sysid_val;
+        cfg.assigned = true;
+        sync_state = SYNC_IDLE;
+        sync_attempts = 0;
+        save_config();
+        make_hostname();
+#if LWIP_MDNS_RESPONDER
+        cyw43_arch_lwip_begin();
+        mdns_resp_rename_netif(&cyw43_state.netif[CYW43_ITF_STA], hostname);
+        cyw43_arch_lwip_end();
+#endif
+    }
+}
+
+/* 100 Hz: sensors, colour model, limits, PWM */
+static void light_tick(uint32_t now)
+{
+    static uint32_t last;
+    bool ok;
+    float temp;
+    if ((uint32_t)(now - last) < 10) return;
+    float dt = (now - last) / 1000.0f;
+    last = now;
+
+    light_sense_poll();
+    temp = light_sense_temp_c(&ok);
+
+    if (light_src == SRC_SHOW && (uint32_t)(now - show_last_ms) > SHOW_TIMEOUT_MS) {
+        light_cmd_t off = { .has_w = true, .fade_ms = 200 };
+        lm_command(&model, &off, now);
+        light_src = SRC_NONE;
+    }
+    lm_update(&model, now, dt, temp, ok);
+
+    if (test_running) {
+        uint32_t step = (now - test_start_ms) / TEST_STEP_MS;
+        float d[LM_N] = {0};
+        if (step < LM_N) d[step] = TEST_DUTY;
+        else { test_running = false; light_src = SRC_NONE; }
+        light_pwm_set(d);
+    } else {
+        light_pwm_set(model.duty);
+    }
+}
+
+/* 1 Hz telemetry and derating warnings */
+static void telemetry(uint32_t now)
+{
+    static uint32_t last, warned_ms;
+    static int warned_level;          /* 0 normal, 1 derating, 2 cut off */
+    bool ok;
+    float temp;
+    char txt[51];
+    if ((uint32_t)(now - last) < 1000) return;
+    last = now;
+
+    temp = light_sense_temp_c(&ok);
+    send_heartbeat(now);
+    send_named_float("LEDTEMP", ok ? temp : NAN, now);
+    send_named_float("LEDPWR", model.out_w, now);
+    send_named_float("LEDDRT", model.derate, now);
+
+    /* 0 normal, 1 derating, 2 cut off. Getting worse is reported at once
+     * (1 at most every 30 s, since the NTC hovers around 60 C); getting
+     * better only once the board is back under 60 C for 10 s. */
+    int level = model.derate <= 0.0f ? 2 : model.derate < 0.98f ? 1 : model.derate >= 1.0f ? 0 : warned_level;
+    bool report = false;
+    if (level == 2 && warned_level < 2) report = true;
+    else if (level == 1 && warned_level == 0 && (uint32_t)(now - warned_ms) > 30000) report = true;
+    else if (level < warned_level && (uint32_t)(now - warned_ms) > 10000) report = true;
+    if (report) {
+        if (level == 2) snprintf(txt, sizeof(txt), "Light %u: LEDs OFF, board %.0fC", cfg.sysid, (double)temp);
+        else if (level == 1) snprintf(txt, sizeof(txt), "Light %u: derating LEDs, board %.0fC", cfg.sysid, (double)temp);
+        else snprintf(txt, sizeof(txt), "Light %u: board temperature normal", cfg.sysid);
+        send_statustext(level == 2 ? 2 : level == 1 ? 4 : 6, txt, now);
+        warned_ms = now;
+        warned_level = level;
+    }
+    if (!ok && (uint32_t)(now - warned_ms) > 30000) {
+        snprintf(txt, sizeof(txt), "Light %u: NTC fault, LEDs at half", cfg.sysid);
+        send_statustext(4, txt, now);
+        warned_ms = now;
+    }
+}
+
+static void status_led(uint32_t now, bool conflict)
+{
+    static int shown = -1;
+    bool on;
+    if (wifi_state != WIFI_UP) on = (now / 500) & 1;
+    else if (conflict) { uint32_t p = now % 1000; on = p < 100 || (p >= 200 && p < 300); }
+    else on = !((uint32_t)(now - last_traffic_ms) < 200 && (now % 200) < 40);
+    if ((int)on == shown) return;
+    shown = on;
+    cyw43_arch_lwip_begin();
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
+    cyw43_arch_lwip_end();
+}
+
+int main(void)
+{
+    bi_decl(bi_program_description("Light controller: MAVLink bridge, LEDs, web page"));
+    bi_decl(bi_2pins_with_func(FC_RX_PIN, FC_TX_PIN, GPIO_FUNC_UART));
+
+    light_pwm_init();                  /* outputs were already held low */
+    light_sense_init();
+    stdio_init_all();
+    fc_uart_init();
+
+    if (cyw43_arch_init()) {
+        while (true) { printf("[light] CYW43 init failed\n"); sleep_ms(2000); }
+    }
+    cyw43_arch_enable_sta_mode();
+    cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
+    cyw43_wifi_get_mac(&cyw43_state, CYW43_ITF_STA, mac);
+    snprintf(mac_str, sizeof(mac_str), "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    light_cfg_load(&cfg, mac);
+    lm_init(&model, &cfg.cal);
+    make_hostname();
+
+    cyw43_arch_lwip_begin();
+    netif_set_hostname(&cyw43_state.netif[CYW43_ITF_STA], hostname);
+    pcb = udp_new_ip_type(IPADDR_TYPE_V4);
+    if (pcb) {
+        ip_set_option(pcb, SOF_BROADCAST);
+        udp_bind(pcb, IP_ANY_TYPE, MAVLINK_UDP_PORT);
+        udp_recv(pcb, on_udp, NULL);
+    }
+    hello_pcb = udp_new_ip_type(IPADDR_TYPE_V4);
+    if (hello_pcb) {
+        ip_set_option(hello_pcb, SOF_BROADCAST);
+        udp_bind(hello_pcb, IP_ANY_TYPE, HELLO_PORT);
+        udp_recv(hello_pcb, on_hello, NULL);
+    }
+    http_srv_start(HTTP_PORT, on_http);
+#if LWIP_MDNS_RESPONDER
+    mdns_resp_init();
+    mdns_resp_add_netif(&cyw43_state.netif[CYW43_ITF_STA], hostname);
+    mdns_resp_add_service(&cyw43_state.netif[CYW43_ITF_STA], hostname, "_http",
+                          DNSSD_PROTO_TCP, HTTP_PORT, NULL, NULL);
+#endif
+    cyw43_arch_lwip_end();
+
+    test_running = true;               /* short self-test: R, G, B, W at 5 % */
+    test_start_ms = now_ms();
+    light_src = SRC_TEST;
+
+    uint32_t hello_at = 0, rssi_at = 0, print_at = 0;
+    mav_parser_t parser;
+    mav_parser_reset(&parser);
+
+    while (true) {
+        uint32_t now = now_ms();
+        uint8_t b;
+        const uint8_t *frame;
+        uint16_t len;
+
+        while (uart_is_writable(FC_UART) && ring_get(&to_fc, &b)) uart_putc_raw(FC_UART, b);
+
+        for (int i = 0; i < 512 && ring_get(&from_fc, &b); i++) {
+            if (mav_parse_byte(&parser, b, &frame, &len)) handle_fc_frame(frame, len, now);
+        }
+
+        apply_pending(now);
+        light_tick(now);
+        wifi_poll(now);
+        sysid_sync(now);
+        telemetry(now);
+
+        bool conflict;
+        cyw43_arch_lwip_begin();
+        conflict = conflict_locked(now) != NULL;
+        cyw43_arch_lwip_end();
+        status_led(now, conflict);
+
+        if (wifi_state == WIFI_UP && (uint32_t)(now - hello_at) >= HELLO_PERIOD_MS) {
+            hello_at = now;
+            send_hello();
+        }
+        if ((uint32_t)(now - rssi_at) >= 2000) {
+            rssi_at = now;
+            if (wifi_state == WIFI_UP) {
+                int32_t v;
+                cyw43_arch_lwip_begin();
+                if (cyw43_wifi_get_rssi(&cyw43_state, &v) == 0) rssi = v;
+                cyw43_arch_lwip_end();
+            }
+        }
+        if ((uint32_t)(now - print_at) >= 3000) {
+            print_at = now;
+            bool tok;
+            float t = light_sense_temp_c(&tok);
+            printf("[light] %s id=%u%s ip=%s fc=%u%s src=%s temp=%.1f%s out=%.2fW sync=%s\n",
+                   hostname, cfg.sysid, cfg.assigned ? "" : "(default)", ip_str, fc_sysid,
+                   fc_armed ? "(armed)" : "", SRC_NAME[light_src], (double)t, tok ? "" : "(fault)",
+                   (double)model.out_w, sync_status);
+        }
+    }
+}

@@ -92,6 +92,16 @@ function(rtkpico_host_config SUFFIX)
 endfunction()
 
 enable_testing()
+
+# Light bridge: routing, LED_CONTROL format and the colour/power model. Pure C,
+# independent of RTKLIB, so it is built once.
+add_executable(test_light_bridge ${CMAKE_CURRENT_LIST_DIR}/test_light_bridge.c
+    ${CMAKE_CURRENT_LIST_DIR}/test_util.c
+    ${RTK_ROOT}/pico/port/mav_route.c ${RTK_ROOT}/pico/port/mav_msginfo.c
+    ${RTK_ROOT}/pico/port/light_model.c ${RTK_ROOT}/pico/port/mavlink_min.c)
+target_include_directories(test_light_bridge PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${RTK_ROOT}/pico/port)
+target_link_libraries(test_light_bridge PRIVATE ${M_LIB})
+add_test(NAME test_light_bridge COMMAND test_light_bridge)
 rtkpico_host_config("")
 rtkpico_host_config(_glo RTKPICO_NO_GAL RTKPICO_ENABLE_GLO)
 
