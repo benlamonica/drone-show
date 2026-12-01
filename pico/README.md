@@ -96,6 +96,241 @@ arm-none-eabi-gdb build/pico/drone-show-controller.elf -ex 'target extended-remo
 Set your surveyed base position in `BASE_ECEF` in `app/main.c`, or leave it
 zero and let the caster's RTCM 1005/1006 supply it.
 
+## Wi-Fi MAVLink bridge (`wifi_bridge`)
+
+A separate firmware for a Pico W or Pico 2 W that forwards MAVLink between a
+flight controller UART and UDP port 14550. It has no RTK and no GPS injection.
+It uses the light controller's flight-controller pins, so it is the first stage
+of that board's firmware. At power-up it runs a light self-test on the light
+controller's LED channels: red, green, blue, white, then all four, 2 s each at
+5 % (`LIGHT_TEST_DUTY_PCT`), then dark. A step that stays dark is a bad LED,
+driver or joint on that channel. The four channels' pulses are staggered so that
+only one string is on at a time, which keeps the all-on step within a 250 mA
+bench supply limit. Configure with `-DLIGHT_TEST_DUTY_PCT=50` (the maximum) for a
+brighter test; then two strings can be on at once, so allow 1 A. On a bare Pico these GPIOs just toggle harmlessly; build
+with `-DLIGHT_TEST=0` to leave the test out. It does not follow show colours yet.
+
+The target is only built when the Wi-Fi network is given at configure time:
+
+```bash
+cmake -S pico -B build/pico -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release \
+      -DRTKPICO_WIFI_SSID=<network> -DRTKPICO_WIFI_PASSWORD=<password>
+cmake --build build/pico -j8 --target wifi_bridge
+picotool load -x build/pico/wifi_bridge.uf2 --ser <pico-serial> -f
+```
+
+Wiring to the OpenFC-Lite-Mini, using its PIO UART (`SERIAL3`, 3.3 V logic). The
+pads are on the board's left edge:
+
+| Pico 2 W | | FC pad (silkscreen) | FC GPIO |
+|---|---|---|---|
+| Pin 1, GP0 (UART0 TX) | -> | `RP0` | GP3, PIOUART0 RX |
+| Pin 2, GP1 (UART0 RX) | <- | `TP0` | GP2, PIOUART0 TX |
+| Pin 3, GND | -- | `GND` | |
+| Pin 39, VSYS | <- | `5v` | |
+
+Power the Pico from the FC's 5 V pad or from its own USB, never both: the Pico's
+VBUS diode would let USB feed the FC's 5 V rail. The `RP0` pad is also pin 4 of
+the ESC connector, so an ESC that drives its telemetry wire will fight the Pico.
+Leave that wire unconnected.
+
+On the flight controller, then reboot it:
+
+```
+SERIAL3_PROTOCOL 2
+SERIAL3_BAUD 460
+```
+
+That is 460800 baud, about 46 KB/s. Change the rate with `FC_BAUD` in
+`app/wifi_bridge.c`, and keep the two matched. 460800 keeps the FC's PIO UART
+receive interrupt at one per 22 us; going higher costs FC CPU time for little gain.
+
+QGroundControl needs no setup if the computer is on the same network: it listens
+on UDP 14550 and connects when it hears the bridge. The bridge broadcasts until
+a ground station answers, then sends only to that station. After 10 s of silence
+from the station it goes back to broadcasting. If broadcasts don't get through,
+add a UDP comm link in QGroundControl with the Pico's address as a target.
+
+The onboard LED blinks slowly while Wi-Fi is down, stays on when connected and
+flickers with traffic. USB serial prints a status line every 3 s with the IP
+address, signal strength, ground station, FC system id and byte counts each way.
+
+## Light bridge (`light_bridge`): the light controller's flight firmware
+
+`light_bridge` is what flies on the light controller. It does everything
+`wifi_bridge` does, and adds the following:
+- It drives the four LED channels from show commands.
+- It owns the drone's MAVLink system id.
+- It reports board temperature and LED power.
+- It serves a web page for testing and calibration.
+
+It uses the same build (Wi-Fi network given at configure time), the same
+wiring and the same FC parameters (`SERIALn_PROTOCOL 2`, `SERIALn_BAUD 460`):
+
+```bash
+cmake --build build/pico -j8 --target light_bridge
+openocd -f interface/cmsis-dap.cfg -f target/rp2350.cfg -c "adapter speed 5000" \
+        -c "program build/pico/light_bridge.elf verify reset exit"
+```
+
+### Routing
+
+| From | What | Goes to |
+|---|---|---|
+| Ground | `LED_CONTROL` (#186) for this drone or for all (`target_system` 0) | consumed: drives the LEDs |
+| Ground | anything with a `target_system` that is another drone's | dropped, so 40 drones' traffic doesn't flood each UART |
+| Ground | everything else, including `GPS_RTCM_DATA` (fragmented RTCM too) and heartbeats | the FC, unchanged |
+| FC | `DEBUG_VECT` named `rgb` (Skybrush show firmware, `SHOW_LED0_TYPE 1`) | consumed: drives the LEDs |
+| FC | everything else | the ground station, by unicast |
+
+Frames are never rewritten. Field offsets come from `port/mav_msginfo.c`, which
+`tools/gen_mavmsg.py` generates from pymavlink's ardupilotmega dialect.
+
+Until a ground station has sent something, only heartbeats are broadcast to
+UDP 14550, so QGroundControl can find the drone without 40 drones broadcasting
+their whole telemetry. The first unicast packet from the ground makes the
+bridge reply to that address. After 10 s of silence from it, the bridge goes
+back to broadcasting heartbeats.
+
+### Light commands
+
+`LED_CONTROL` uses `pattern` and `custom_bytes` like this:
+
+| `pattern` | `custom_len` | `custom_bytes` | Result |
+|---|---|---|---|
+| 0 | any | ignored | off |
+| 255 | 3 | R, G, B | colour; white is synthesised from the grey part using the calibrated W mix |
+| 255 | 4 | R, G, B, W | colour with explicit white |
+| 255 | 5 | R, G, B, W, fade | as above, fading over `fade` x 10 ms |
+| others | | | ignored |
+
+All values are 0-255. Example with pymavlink, setting drone 12 to dim red:
+
+```python
+mav.led_control_send(12, 0, 0, 255, 4, [40, 0, 0, 0] + [0] * 20)
+```
+
+Each colour goes through gamma 2.2, then the per-channel calibration gain, then
+the limits below. The result is a 500 Hz, 16-bit PWM on each AL8860 (the
+datasheet recommends dimming at or below 500 Hz). The four channels' pulses are
+spread across the period, so up to 25 % duty no two strings draw at once.
+
+What happens when commands stop:
+- **Skybrush `rgb` stream:** the LEDs fade to dark 2 s after the stream stops, so
+  a drone that loses its show link doesn't freeze on a stale colour.
+- **`LED_CONTROL` and the web page:** these are set-and-hold, and the colour stays.
+- **A colour set from the web page:** it takes priority over the show stream for
+  30 s.
+
+### Limits
+
+| Limit | Default | Notes |
+|---|---|---|
+| Average LED power | 5 W over 30 s | Short flashes above it are allowed. Once the 30 s average reaches the budget, output is scaled to hold it there. Settable on the web page (calibration, "Budget") |
+| Temperature (NTC `TH1`, GPIO26) | full output to 60 C, linear to off at 80 C | |
+| NTC fault (open or shorted) | output halved | |
+
+The power estimate uses red 4.4 W and green, blue and white about 6.5 W per
+string at 100 %. Both the budget and the temperature points are the
+README's estimates. Run the enclosed-board bench test before trusting them.
+
+### System id
+
+Every drone needs its own MAVLink system id (1-250). The light controller keeps
+it in the last flash sector and sets it on the flight controller, so the FCs
+need no per-drone setup:
+
+1. **First boot:** the id is a placeholder derived from the Wi-Fi MAC, and the
+   board calls itself `light-xxxxxx` (last three MAC bytes). With 40 drones,
+   placeholders will collide, so the bridge leaves the FC alone until an id is
+   assigned.
+2. **Assign:** open the board's page (`http://light-xxxxxx.local/`, or its IP) and
+   enter the drone number under "Drone ID". It is saved, the board becomes
+   `lightNN`, and it starts syncing.
+3. **Sync:** when the FC's heartbeat shows a different id, the bridge sends
+   `PARAM_SET MAV_SYSID` (falling back to `SYSID_THISMAV` on older ArduPilot),
+   waits for the FC to confirm the value, and sends
+   `MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN`. It never does this while the FC reports
+   armed, and gives up after three tries; the web page shows the sync state.
+
+Light controllers announce themselves to each other on UDP 14560 every 2 s. If
+two live ones use the same id, both web pages show a warning naming the other,
+and both status LEDs double-blink. Every board's page also lists every other
+board it hears, with links, so you can reach all 40 from any one of them.
+
+The bridge itself is component 25 (`MAV_COMP_ID_USER1`) under the same system
+id. It sends a heartbeat (type `ONBOARD_CONTROLLER`, autopilot `INVALID`) to the
+ground station.
+
+### Telemetry
+
+Once a second, to the ground station and to the FC:
+
+| `NAMED_VALUE_FLOAT` | Meaning |
+|---|---|
+| `LEDTEMP` | board temperature, C (NaN if the NTC is faulty) |
+| `LEDPWR` | estimated LED power, W |
+| `LEDDRT` | temperature derating, 1 = none, 0 = LEDs off |
+
+A `STATUSTEXT` warning is sent when derating starts (at most every 30 s), and a
+critical one when the LEDs are cut at 80 C. A notice follows once the board has
+been back under 60 C for 10 s.
+
+ArduPilot logs both kinds of message it receives on a MAVLink port:
+- `NAMED_VALUE_FLOAT` goes to the `NVAL` log message (with the source system and
+  component).
+- `STATUSTEXT` goes to `MSG`.
+
+So the values end up in the FC's dataflash log. In QGroundControl, open
+Analyze Tools > MAVLink Inspector, pick the vehicle and component 25, and
+expand `NAMED_VALUE_FLOAT`. Tick a field to plot it. The warnings appear in
+QGroundControl's message list.
+
+### Web page
+
+`http://<board>/` (or `http://lightNN.local/` on systems with mDNS) shows:
+- status: id, FC and ground station links, temperature, power, battery,
+  Wi-Fi and firmware
+- colour sliders (R, G, B, W and a W mix)
+- calibration: per-channel gains, white mix and power budget, saved to flash
+- the drone id field
+- the other boards on the network
+
+The JSON API it uses:
+
+| Request | Parameters (url-encoded) |
+|---|---|
+| `GET /api/state` | |
+| `POST /api/led` | `r`, `g`, `b`, optional `w`, optional `fade` (ms) |
+| `POST /api/cal` | `r`, `g`, `b`, `w`, `mix` (percent), `budget` (W), `save=1` to store |
+| `POST /api/sysid` | `id` (1-250): store and apply |
+| `POST /api/test` | runs the short self-test |
+
+Saving is refused while the FC reports armed. There is no authentication:
+anyone on the show network can change colours, calibration and ids. Keep the
+show network closed (WPA2, no guest access).
+
+At power-up, and from the web page's button or `POST /api/test`, a self-test
+shows red, green, blue and white for 0.25 s each at 5 % duty
+(`LIGHT_BOOT_TEST=0` skips it at power-up). The LED pins are driven low from a
+constructor before `main()`. The PWM takes over only after both slices have
+wrapped once: compare levels are double-buffered, and an inverted output still
+holds pwm_init()'s level 0 ("on") until the first wrap, which used to flash
+white at full current for about 1 ms at every boot.
+
+### Networks with 40 or more drones
+
+- **Access point:** most consumer access points struggle past 30-50 clients.
+  Use one rated for the count (most enterprise and prosumer ones are), or split
+  the fleet across two APs on different, non-overlapping channels. The bridges
+  find the ground station by its first packet, so they need no per-AP setup.
+- **Stream rates:** keep them modest. Ground stations ask for their own rates;
+  for a show server, a few Hz of position and status per drone is plenty.
+  Every drone's traffic shares one channel.
+- **Unicast:** keep the ground station's traffic unicast. Broadcast on 2.4 GHz
+  goes out at the slowest basic rate, which is why the bridge only broadcasts
+  heartbeats.
+
 ## Base corrections over Wi-Fi (NTRIP)
 
 Corrections come from `str2str` on a Raspberry Pi attached to the base

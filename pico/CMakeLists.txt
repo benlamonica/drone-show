@@ -178,6 +178,73 @@ if(RTKPICO_NTRIP_PORT)
 endif()
 rtkpico_configure(drone-show-controller)
 
+# --- Wi-Fi MAVLink bridge ------------------------------------------------------
+# Flight controller UART <-> UDP and nothing else: no RTK, no GPS injection.
+# The first stage of the light controller's firmware, on the same UART pins.
+# The Wi-Fi credentials are required, and the target is skipped without them.
+if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
+  add_executable(wifi_bridge
+      ${RTK_ROOT}/pico/app/wifi_bridge.c
+      ${RTK_ROOT}/pico/port/mavlink_min.c
+  )
+  target_include_directories(wifi_bridge PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port)
+  target_link_libraries(wifi_bridge pico_stdlib hardware_uart hardware_irq hardware_pwm
+      pico_cyw43_arch_lwip_threadsafe_background)
+  pico_enable_stdio_usb(wifi_bridge 1)
+  pico_enable_stdio_uart(wifi_bridge 0)   # the UART is the flight controller link
+  target_compile_definitions(wifi_bridge PRIVATE
+      PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
+      WIFI_SSID="${RTKPICO_WIFI_SSID}"
+      WIFI_PASSWORD="${RTKPICO_WIFI_PASSWORD}")
+  if(DEFINED LIGHT_TEST_DUTY_PCT)   # e.g. -DLIGHT_TEST_DUTY_PCT=50 for a brighter self-test
+    target_compile_definitions(wifi_bridge PRIVATE LIGHT_TEST_DUTY_PCT=${LIGHT_TEST_DUTY_PCT})
+  endif()
+  pico_add_extra_outputs(wifi_bridge)
+else()
+  message(STATUS "wifi_bridge skipped: set RTKPICO_WIFI_SSID and RTKPICO_WIFI_PASSWORD")
+endif()
+
+# --- light bridge: the light controller's flight firmware -----------------------
+# MAVLink bridge + LED driver + web page. See "Light bridge" in README.md.
+if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
+  # Embed web/light.html as a C array; editing the page re-runs CMake.
+  set(LIGHT_PAGE ${RTK_ROOT}/pico/web/light.html)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LIGHT_PAGE})
+  file(READ ${LIGHT_PAGE} _page HEX)
+  string(LENGTH "${_page}" _hexlen)
+  math(EXPR _pagelen "${_hexlen} / 2")
+  string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _page "${_page}")
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/light_page.c
+       "const char light_page[] = {${_page}0};\nconst unsigned light_page_len = ${_pagelen};\n")
+  execute_process(COMMAND git -C ${RTK_ROOT} describe --always --dirty
+                  OUTPUT_VARIABLE LIGHT_FW_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+
+  add_executable(light_bridge
+      ${RTK_ROOT}/pico/app/light_bridge.c
+      ${RTK_ROOT}/pico/port/mavlink_min.c
+      ${RTK_ROOT}/pico/port/mav_route.c
+      ${RTK_ROOT}/pico/port/mav_msginfo.c
+      ${RTK_ROOT}/pico/port/light_model.c
+      ${RTK_ROOT}/pico/port/light_pwm.c
+      ${RTK_ROOT}/pico/port/light_cfg.c
+      ${RTK_ROOT}/pico/port/http_srv.c
+      ${CMAKE_CURRENT_BINARY_DIR}/light_page.c
+  )
+  target_include_directories(light_bridge PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port)
+  target_link_libraries(light_bridge pico_stdlib hardware_uart hardware_irq hardware_pwm
+      hardware_adc hardware_flash pico_flash pico_cyw43_arch_lwip_threadsafe_background
+      pico_lwip_mdns)
+  target_compile_definitions(light_bridge PRIVATE
+      LIGHT_BRIDGE_LWIP=1
+      PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
+      LIGHT_FW_VERSION="${LIGHT_FW_VERSION}"
+      WIFI_SSID="${RTKPICO_WIFI_SSID}"
+      WIFI_PASSWORD="${RTKPICO_WIFI_PASSWORD}")
+  pico_enable_stdio_usb(light_bridge 1)
+  pico_enable_stdio_uart(light_bridge 0)
+  pico_add_extra_outputs(light_bridge)
+endif()
+
 # --- on-target benchmark -------------------------------------------------------
 add_executable(bench_target ${RTK_ROOT}/pico/app/bench_target.c)
 target_include_directories(bench_target PRIVATE ${RTK_ROOT}/pico/test)
