@@ -12,6 +12,12 @@ typedef struct {
     bool        assigned;   /* set from the web page; until then the id is only
                                a MAC-derived placeholder and the FC is left alone */
     light_cal_t cal;
+    /* Wi-Fi update in flight: the slot we rebooted into to try a new image
+     * (0 = A, 1 = B, -1 none) and its version. Read once at the next boot to
+     * report whether the update stuck or was rolled back. Added in config
+     * version 2; older configs load with "none". */
+    int8_t      ota_slot;
+    uint32_t    ota_version;
 } light_cfg_t;
 
 /* Load, or fill defaults (id derived from the MAC) if the sector is blank or

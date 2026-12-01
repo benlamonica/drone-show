@@ -51,6 +51,12 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;p
 <div class="bar"><input type="number" id="sid" min="1" max="250"><button class="p" onclick="saveId()">Save and apply</button><span id="sidmsg"></span></div>
 </div>
 
+<div class="card"><h2>Firmware</h2><div class="grid" id="fwi"></div>
+<div class="k">Choose <b>light_bridge_ota.bin</b>. It is written to the other slot and only kept if it starts up and joins Wi-Fi; otherwise the board goes back to this version by itself after about 17 s. Refused while the FC is armed.</div>
+<div class="bar"><input type="file" id="fwf" accept=".bin"><button class="p" onclick="upload()">Update firmware</button>
+<label class="k"><input type="checkbox" id="fwdown"> allow an older version</label></div>
+<progress id="fwp" max="100" value="0" style="width:100%;margin-top:8px"></progress><div id="fwmsg" class="k"></div></div>
+
 <div class="card"><h2>Other light controllers on this network</h2><table id="fleet"></table></div>
 </main>
 <script>
@@ -70,6 +76,27 @@ function sendCal(save){post('/api/cal',`r=${$('cr').value}&g=${$('cg').value}&b=
  .then(j=>{if(save)alert(j.ok?'Saved':'Not saved: '+(j.error||'?'))})}
 function saveId(){const v=+$('sid').value;if(!(v>=1&&v<=250)){alert('ID must be 1-250');return}
  post('/api/sysid','id='+v).then(j=>{$('sidmsg').textContent=j.ok?' saved':' '+(j.error||'failed')})}
+// SHA-256 (crypto.subtle needs HTTPS, which this page isn't)
+function sha256(buf){const K=[],H=[];let n=0;for(let c=2;n<64;c++){let p=1;for(let d=2;d*d<=c;d++)if(c%d==0){p=0;break}
+ if(p){if(n<8)H[n]=(Math.pow(c,1/2)*2**32)|0;K[n++]=(Math.pow(c,1/3)*2**32)|0}}
+ const l=buf.length,N=((l+72)>>6)<<6,m=new Uint8Array(N);m.set(buf);m[l]=0x80;const v=new DataView(m.buffer);
+ v.setUint32(N-4,(l*8)>>>0);v.setUint32(N-8,Math.floor(l/0x20000000));const W=new Int32Array(64),r=(x,k)=>x>>>k|x<<(32-k);
+ for(let o=0;o<N;o+=64){for(let i=0;i<16;i++)W[i]=v.getUint32(o+4*i);
+  for(let i=16;i<64;i++){const a=W[i-15],b=W[i-2];W[i]=(r(a,7)^r(a,18)^a>>>3)+W[i-7]+(r(b,17)^r(b,19)^b>>>10)+W[i-16]|0}
+  let[a,b,c,d,e,f,g,h]=H;for(let i=0;i<64;i++){const t1=h+(r(e,6)^r(e,11)^r(e,25))+(e&f^~e&g)+K[i]+W[i]|0,
+   t2=(r(a,2)^r(a,13)^r(a,22))+(a&b^a&c^b&c)|0;h=g;g=f;f=e;e=d+t1|0;d=c;c=b;b=a;a=t1+t2|0}
+  [a,b,c,d,e,f,g,h].forEach((x,i)=>H[i]=H[i]+x|0)}
+ return H.map(x=>(x>>>0).toString(16).padStart(8,'0')).join('')}
+let fwWait=0;
+function upload(){const f=$('fwf').files[0];if(!f){alert('Choose light_bridge_ota.bin first');return}
+ $('fwmsg').textContent='Hashing...';f.arrayBuffer().then(b=>{const d=new Uint8Array(b),h=sha256(d);
+  const x=new XMLHttpRequest();x.open('POST','/api/ota'+($('fwdown').checked?'?downgrade=1':''));
+  x.setRequestHeader('X-Image-SHA256',h);x.setRequestHeader('Content-Type','application/octet-stream');
+  x.upload.onprogress=e=>{$('fwp').value=e.loaded*100/e.total;$('fwmsg').textContent='Uploading '+Math.round(e.loaded/1024)+' / '+Math.round(e.total/1024)+' KB'};
+  x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch(e){}
+   if(j.ok){$('fwmsg').textContent='Written to slot '+j.slot+', version '+j.version+'. Rebooting and testing it...';fwWait=j.version}
+   else $('fwmsg').textContent='Not updated: '+(j.error||x.status)};
+  x.onerror=()=>$('fwmsg').textContent='Upload failed (connection lost). Nothing was changed.';x.send(d)})}
 function cell(k,v,cls){return`<div><div class="k">${k}</div><div class="v ${cls||''}">${v}</div></div>`}
 function tick(){fetch('/api/state').then(r=>r.json()).then(s=>{
  document.title=$('title').textContent=s.hostname+' (drone '+s.sysid+(s.assigned?'':', not assigned')+')';
@@ -85,6 +112,11 @@ function tick(){fetch('/api/state').then(r=>r.json()).then(s=>{
  $('msgs').innerHTML=m.map(x=>`<p class="warn">${x}</p>`).join('');
  if(!calInit){calInit=1;$('cr').value=Math.round(s.cal.r*100);$('cg').value=Math.round(s.cal.g*100);$('cb').value=Math.round(s.cal.b*100);
   $('cw').value=Math.round(s.cal.w*100);$('cm').value=Math.round(s.cal.mix*100);$('cp').value=s.cal.budget;calShow();$('sid').value=s.sysid}
+ const o=s.ota;$('fwi').innerHTML=cell('Running slot',o.slot)+cell('Version',o.version)+cell('Build',s.fw)
+  +cell('State',o.trial?'trial: confirming...':o.state,o.trial?'warn':'')+cell('Last update',o.last||'-');
+ if(o.state=='receiving')$('fwp').value=o.received*100/Math.max(1,o.total);
+ if(fwWait&&o.version==fwWait&&!o.trial){$('fwmsg').textContent='Updated and confirmed: version '+o.version+' in slot '+o.slot;fwWait=0}
+ else if(fwWait&&o.version!=fwWait&&o.last.indexOf('rolled back')>=0){$('fwmsg').textContent='The new version did not confirm; rolled back. '+o.last;fwWait=0}
  $('fleet').innerHTML='<tr><th>Id</th><th>Host</th><th>IP</th><th>MAC</th><th>FC id</th></tr>'+s.fleet.map(f=>
   `<tr class="${f.sysid==s.sysid?'warn':''}"><td>${f.sysid}${f.assigned?'':'*'}</td><td>${f.host}</td><td><a href="http://${f.ip}/">${f.ip}</a></td><td>${f.mac}</td><td>${f.fc||'-'}</td></tr>`).join('')
 }).catch(()=>{}).finally(()=>setTimeout(tick,1000))}

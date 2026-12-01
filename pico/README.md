@@ -168,9 +168,9 @@ It uses the same build (Wi-Fi network given at configure time), the same
 wiring and the same FC parameters (`SERIALn_PROTOCOL 2`, `SERIALn_BAUD 460`):
 
 ```bash
-cmake --build build/pico -j8 --target light_bridge
-openocd -f interface/cmsis-dap.cfg -f target/rp2350.cfg -c "adapter speed 5000" \
-        -c "program build/pico/light_bridge.elf verify reset exit"
+cmake --build build/pico -j8 --target light_bridge light_bridge_ota light_pt
+./pico/scripts/flash_light.sh build/pico          # first time, over SWD (see below)
+python3 pico/tools/ota_update.py build/pico/light_bridge_ota.bin --all   # afterwards
 ```
 
 ### Routing
@@ -317,6 +317,87 @@ constructor before `main()`. The PWM takes over only after both slices have
 wrapped once: compare levels are double-buffered, and an inverted output still
 holds pwm_init()'s level 0 ("on") until the first wrap, which used to flash
 white at full current for about 1 ms at every boot.
+
+### Firmware updates over Wi-Fi
+
+The flash is split by the RP2350 boot ROM's partition table
+(`config/light_pt.json`). Updates go into the slot the board is not running
+from, and the boot ROM only keeps them once they have proved they work.
+
+| Offset | Size | Contents |
+|---|---|---|
+| 0x000000 | 4 KB | partition table |
+| 0x002000 | 960 KB | slot A |
+| 0x0F2000 | 960 KB | slot B |
+| 0x1FF000 | 4 KB | settings: drone id, calibration (never touched by updates) |
+
+The build produces two images of the same firmware:
+
+| Image | Use |
+|---|---|
+| `light_bridge.bin` | installed in slot A over SWD, once per board |
+| `light_bridge_ota.bin` | flagged try-before-you-buy (TBYB), for Wi-Fi updates |
+
+The version is the build time: minutes since 2026-01-01, set when CMake
+configures. So re-run `cmake -S pico -B build/pico` before building an
+update. The firmware refuses an image with the same version, and refuses an
+older one unless asked (`?downgrade=1`, `--downgrade`, or the web page's
+checkbox).
+
+**One-time setup per board (SWD).** Wire the debug probe as for the first
+flash, then:
+
+```bash
+./pico/scripts/flash_light.sh build/pico [probe-serial]
+```
+
+This writes the partition table, puts `light_bridge.bin` in slot A and
+invalidates slot B. The settings sector is not touched, so the drone id and
+calibration survive. Older settings are migrated automatically. Don't
+`program` an `.elf` with OpenOCD on a partitioned board: it links at
+0x10000000 and would overwrite the partition table.
+
+**An update:**
+1. `POST /api/ota` with the image as the body and its SHA-256 in an
+   `X-Image-SHA256` header. The web page's Firmware card and
+   `tools/ota_update.py` both do this.
+2. The upload is refused while the FC is armed, or if it was seen armed in the
+   last minute.
+3. While it is written, the status LED flickers fast. MAVLink keeps flowing,
+   with short gaps during the ~45 ms sector erases.
+4. The target slot's first sector is erased at the start and written last. An
+   interrupted or corrupted upload therefore leaves nothing bootable there, and
+   the board carries on as it was.
+5. The hash is checked over the received data, then again over what was
+   written to flash.
+6. The board then reboots with a flash-update boot into the new slot. The boot
+   ROM runs the TBYB image as a trial, with its watchdog armed (about 16.7 s).
+7. The new firmware accepts itself (`rom_explicit_buy`) once Wi-Fi is up and it
+   has run for 5 s. If it crashes, hangs or never joins Wi-Fi, the watchdog
+   reboots the board, and a normal boot never picks an unaccepted TBYB image,
+   so it is back on the old slot.
+8. The web page and `/api/state` (`ota`) show the running slot, version, any
+   trial in progress and the result of the last update. A `STATUSTEXT` reports
+   "firmware updated" or "update rolled back" to the FC log and the ground
+   station.
+
+**The fleet:**
+
+```bash
+python3 pico/tools/ota_update.py build/pico/light_bridge_ota.bin --all
+python3 pico/tools/ota_update.py build/pico/light_bridge_ota.bin light12.local 192.168.50.211
+```
+
+`--all` finds boards from their UDP 14560 announcements. Four boards update at
+a time (`--parallel`), and armed drones are skipped. The script waits for each
+board to come back and prints whether it ended up updated or rolled back.
+
+**Recovery:** the SWD install above always works. It rewrites the partition
+table and slot A whatever state the flash is in, and keeps the settings.
+
+**Rollback test:** configure with `-DLIGHT_OTA_TEST=ON` to also build
+`light_bridge_ota_nobuy.bin`. It never accepts itself, so installing it must
+end with the board back on its previous version after about 17 s.
 
 ### Networks with 40 or more drones
 

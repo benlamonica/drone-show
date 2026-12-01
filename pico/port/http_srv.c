@@ -24,14 +24,51 @@ typedef struct {
     int   left[2];
     bool  copy[2];
     bool  replying;
+    bool  streaming;
+    long  stream_left;          /* body bytes still to come */
+    uint32_t preacked;          /* body bytes TCP already acknowledged */
     int   idle;
 } conn_t;
 
 static conn_t conns[MAX_CONN];
 static http_handler_t handler_;
+static const char *stream_path_;
+static http_stream_begin_t stream_begin_;
+static http_stream_data_t stream_data_;
+static http_stream_abort_t stream_abort_;
+static conn_t *stream_conn_;
+
+void http_srv_set_stream(const char *path, http_stream_begin_t begin,
+                         http_stream_data_t data, http_stream_abort_t abort)
+{
+    stream_path_ = path;
+    stream_begin_ = begin;
+    stream_data_ = data;
+    stream_abort_ = abort;
+}
+
+bool http_stream_active(void) { return stream_conn_ != NULL; }
+
+void http_stream_consumed(uint32_t n)
+{
+    if (stream_conn_) {
+        uint32_t k = n < stream_conn_->preacked ? n : stream_conn_->preacked;
+        stream_conn_->preacked -= k;
+        n -= k;
+    }
+    while (stream_conn_ && stream_conn_->pcb && n) {
+        u16_t k = n > 0xFFFF ? 0xFFFF : (u16_t)n;
+        tcp_recved(stream_conn_->pcb, k);
+        n -= k;
+    }
+}
 
 static void conn_free(conn_t *c)
 {
+    if (c == stream_conn_) {
+        stream_conn_ = NULL;
+        if (c->streaming && stream_abort_) stream_abort_();
+    }
     if (c->pcb) {
         tcp_arg(c->pcb, NULL);
         tcp_recv(c->pcb, NULL);
@@ -109,6 +146,31 @@ static const char *reason(int st)
     }
 }
 
+static void start_reply(conn_t *c, int status, const char *ctype, const char *body, int len, bool is_static)
+{
+    c->p[0] = c->hdr;
+    c->left[0] = snprintf(c->hdr, sizeof(c->hdr),
+        "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status, reason(status), ctype, len);
+    c->copy[0] = true;
+    c->p[1] = body;
+    c->left[1] = len;
+    c->copy[1] = !is_static;
+    c->replying = true;
+    send_more(c);
+}
+
+void http_stream_reply(int status, const char *json)
+{
+    conn_t *c = stream_conn_;
+    if (!c || !c->pcb) return;
+    c->streaming = false;               /* finished: no abort callback */
+    stream_conn_ = NULL;
+    snprintf(c->out, OUT_MAX, "%s", json);
+    start_reply(c, status, "application/json", c->out, (int)strlen(c->out), false);
+}
+
 static void handle_request(conn_t *c, char *body)
 {
     char *method = c->rx, *path, *q, *sp;
@@ -125,17 +187,41 @@ static void handle_request(conn_t *c, char *body)
     handler_(method, path, strcmp(method, "POST") == 0 ? body : (q ? q : ""), &r, c->out, OUT_MAX);
     if (!r.body) { r.body = c->out; r.len = (int)strlen(c->out); }
 
-    c->p[0] = c->hdr;
-    c->left[0] = snprintf(c->hdr, sizeof(c->hdr),
-        "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
-        "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        r.status, reason(r.status), r.ctype, r.len);
-    c->copy[0] = true;
-    c->p[1] = r.body;
-    c->left[1] = r.len;
-    c->copy[1] = !r.is_static;
-    c->replying = true;
-    send_more(c);
+    start_reply(c, r.status, r.ctype, r.body, r.len, r.is_static);
+}
+
+/* Headers are complete and this is the streamed path: hand over. `body` and
+ * `have` are the body bytes that arrived with the headers (already
+ * acknowledged to TCP); `p`/`pofs` the rest of the current pbuf. */
+static void start_stream(conn_t *c, long clen, const char *body, int have, struct pbuf *p, u16_t pofs)
+{
+    const char *err;
+    if (stream_conn_) err = "another upload is in progress";
+    else err = stream_begin_(c->rx, clen);
+    if (err) {
+        snprintf(c->out, OUT_MAX, "{\"ok\":false,\"error\":\"%s\"}", err);
+        start_reply(c, 400, "application/json", c->out, (int)strlen(c->out), false);
+        return;
+    }
+    stream_conn_ = c;
+    c->streaming = true;
+    c->stream_left = clen;
+    if (have > 0) {
+        stream_data_((const uint8_t *)body, (uint16_t)have);
+        c->stream_left -= have;
+        c->preacked = (uint32_t)have;
+    }
+    if (p && pofs < p->tot_len) {
+        uint8_t tmp[256];
+        u16_t ofs = pofs;
+        while (ofs < p->tot_len) {
+            u16_t n = (u16_t)(p->tot_len - ofs > sizeof(tmp) ? sizeof(tmp) : p->tot_len - ofs);
+            pbuf_copy_partial(p, tmp, n, ofs);
+            stream_data_(tmp, n);
+            c->stream_left -= n;
+            ofs += n;
+        }
+    }
 }
 
 static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
@@ -144,6 +230,22 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
     (void)err;
     if (!c) { if (p) pbuf_free(p); tcp_abort(pcb); return ERR_ABRT; }
     if (!p) { finish(c); return ERR_OK; }
+    if (c->streaming) {
+        /* Body of an upload: pass it on, but leave the TCP window closed
+         * until the application has written it (http_stream_consumed). */
+        uint8_t tmp[256];
+        u16_t ofs = 0;
+        while (ofs < p->tot_len) {
+            u16_t n = (u16_t)(p->tot_len - ofs > sizeof(tmp) ? sizeof(tmp) : p->tot_len - ofs);
+            pbuf_copy_partial(p, tmp, n, ofs);
+            stream_data_(tmp, n);
+            ofs += n;
+        }
+        c->stream_left -= p->tot_len;
+        c->idle = 0;
+        pbuf_free(p);
+        return ERR_OK;
+    }
     if (c->replying) { tcp_recved(pcb, p->tot_len); pbuf_free(p); return ERR_OK; }
 
     int room = RX_MAX - c->rxlen;
@@ -151,12 +253,12 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
     pbuf_copy_partial(p, c->rx + c->rxlen, (u16_t)n, 0);
     c->rxlen += n;
     c->rx[c->rxlen] = 0;
-    tcp_recved(pcb, p->tot_len);
-    pbuf_free(p);
     c->idle = 0;
 
     char *eoh = strstr(c->rx, "\r\n\r\n");
     if (!eoh) {
+        tcp_recved(pcb, p->tot_len);
+        pbuf_free(p);
         if (c->rxlen >= RX_MAX) finish(c);
         return ERR_OK;
     }
@@ -165,6 +267,21 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
     if (!cl) cl = strstr(c->rx, "content-length:");
     if (cl && cl < eoh) clen = strtol(cl + 15, NULL, 10);
     char *body = eoh + 4;
+
+    if (stream_path_ && !strncmp(c->rx, "POST ", 5) &&
+        !strncmp(c->rx + 5, stream_path_, strlen(stream_path_)) &&
+        (c->rx[5 + strlen(stream_path_)] == ' ' || c->rx[5 + strlen(stream_path_)] == '?')) {
+        /* Acknowledge only what went into rx (headers and any body bytes
+         * there); the rest of this pbuf is body and waits for the app. */
+        int have = (int)((c->rx + c->rxlen) - body);
+        tcp_recved(pcb, (u16_t)n);
+        *eoh = 0;
+        start_stream(c, clen, body, have, p, (u16_t)n);
+        pbuf_free(p);
+        return ERR_OK;
+    }
+    tcp_recved(pcb, p->tot_len);
+    pbuf_free(p);
     if (clen < 0 || clen > RX_MAX) { finish(c); return ERR_OK; }
     if ((c->rx + c->rxlen) - body < clen) {
         if (c->rxlen >= RX_MAX) finish(c);

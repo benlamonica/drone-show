@@ -17,6 +17,9 @@
 *     STATUSTEXT warnings when temperature derating starts or cuts the LEDs.
 *   - Announces itself to the other light controllers (UDP 14560) so id
 *     clashes show up on the web page and the status LED.
+*   - Updates its own firmware over Wi-Fi (POST /api/ota) into the other A/B
+*     slot, and only keeps the new image once it has proved healthy; see
+*     port/light_ota.h.
 *
 * GP0 = UART0 TX to the FC, GP1 = UART0 RX from the FC. See pico/README.md.
 *-----------------------------------------------------------------------------*/
@@ -46,6 +49,8 @@
 #include "light_pwm.h"
 #include "light_cfg.h"
 #include "http_srv.h"
+#include "light_ota.h"
+#include <stdlib.h>
 
 #if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD)
 #error "Configure with -DRTKPICO_WIFI_SSID=... -DRTKPICO_WIFI_PASSWORD=..."
@@ -98,6 +103,14 @@
 #define TEST_DUTY        0.05f
 
 #define RING_SIZE 8192              /* power of two */
+
+/* Wi-Fi update: a trial image is accepted once Wi-Fi is up and the main loop
+ * has run this long. The boot ROM's trial watchdog is 16.7 s. */
+#define OTA_HEALTHY_MS   5000
+#define ARMED_RECENT_MS  60000      /* refuse updates this long after seeing "armed" */
+#ifndef LIGHT_OTA_TEST_NO_BUY
+#define LIGHT_OTA_TEST_NO_BUY 0     /* test build: never accept a trial (rollback test) */
+#endif
 
 /* --- rings ------------------------------------------------------------------ */
 typedef struct { uint8_t buf[RING_SIZE]; volatile uint32_t head, tail; } ring_t;
@@ -164,6 +177,7 @@ static uint8_t  fc_sysid;
 static bool     fc_armed;
 static uint32_t fc_hb_ms;
 static bool     fc_seen;
+static uint32_t fc_armed_ms;        /* last time a heartbeat said armed */
 static float    fc_param_val = -1;
 static char     fc_param_name[17];
 static uint32_t fc_param_ms;
@@ -461,6 +475,7 @@ static void handle_fc_frame(const uint8_t *f, uint16_t len, uint32_t now)
     if (id == MAVLINK_MSG_HEARTBEAT && mav_frame_compid(f) == 1) {
         fc_sysid = mav_frame_sysid(f);
         fc_armed = (mavr_u8(f, 6) & MAV_MODE_FLAG_SAFETY_ARMED) != 0;   /* base_mode */
+        if (fc_armed) fc_armed_ms = now;
         fc_hb_ms = now;
         fc_seen  = true;
     } else if (id == MSG_PARAM_VALUE) {
@@ -586,6 +601,117 @@ static void make_hostname(void)
     else snprintf(hostname, sizeof(hostname), "light-%02x%02x%02x", mac[3], mac[4], mac[5]);
 }
 
+/* --- Wi-Fi update ----------------------------------------------------------------- */
+static char     ota_last[112] = "";       /* result of the last update, for the web page */
+static char     ota_note[51] = "";        /* STATUSTEXT to send once after an update     */
+static bool     ota_replied;
+static uint32_t ota_reboot_at;
+
+static bool armed_recently(void)
+{
+    uint32_t t = now_ms();
+    if (fc_seen && fc_armed && (uint32_t)(t - fc_hb_ms) < FC_TIMEOUT_MS) return true;
+    return fc_armed_ms && (uint32_t)(t - fc_armed_ms) < ARMED_RECENT_MS;
+}
+
+static int hexval(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+           c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* lwIP context: the headers of POST /api/ota are in. */
+static const char *ota_begin(const char *headers, long clen)
+{
+    uint8_t sha[32];
+    const char *h = strstr(headers, "X-Image-SHA256:");
+    if (!h) h = strstr(headers, "x-image-sha256:");
+    if (!h) return "missing X-Image-SHA256 header";
+    h += 15;
+    while (*h == ' ') h++;
+    for (int i = 0; i < 32; i++) {
+        int a = hexval(h[2 * i]), b = a < 0 ? -1 : hexval(h[2 * i + 1]);
+        if (a < 0 || b < 0) return "bad X-Image-SHA256 header";
+        sha[i] = (uint8_t)(a << 4 | b);
+    }
+    if (armed_recently()) return "FC is armed (or was in the last minute)";
+    const char *eol = strstr(headers, "\r\n");
+    const char *dn = strstr(headers, "downgrade=1");
+    ota_replied = false;
+    return light_ota_begin(clen > 0 ? (uint32_t)clen : 0, sha, dn && (!eol || dn < eol));
+}
+
+static void ota_consumed(uint32_t n)
+{
+    cyw43_arch_lwip_begin();
+    http_stream_consumed(n);
+    cyw43_arch_lwip_end();
+}
+
+static void ota_reply(int status, const char *json)
+{
+    cyw43_arch_lwip_begin();
+    http_stream_reply(status, json);
+    cyw43_arch_lwip_end();
+    ota_replied = true;
+}
+
+static void save_config(void);
+
+/* Main loop: write the upload, then reply and reboot into the new slot. */
+static void ota_service(uint32_t now)
+{
+    const ota_status_t *o = light_ota_status();
+    char msg[200];
+
+    if (o->state == OTA_RECEIVING && light_ota_poll(ota_consumed)) {
+        cfg.ota_slot = (int8_t)o->target_slot;
+        cfg.ota_version = o->new_version;
+        save_config();
+        snprintf(msg, sizeof(msg), "{\"ok\":true,\"slot\":\"%c\",\"version\":%lu,\"rebooting\":true}",
+                 'A' + o->target_slot, (unsigned long)o->new_version);
+        ota_reply(200, msg);
+        ota_reboot_at = now + 800;        /* let the reply go out */
+    }
+    if (o->state == OTA_FAILED && !ota_replied) {
+        snprintf(msg, sizeof(msg), "{\"ok\":false,\"error\":\"%s\"}", o->message);
+        ota_reply(400, msg);
+        snprintf(ota_last, sizeof(ota_last), "upload failed: %s", o->message);
+    }
+    if (ota_reboot_at && (int32_t)(now - ota_reboot_at) >= 0) light_ota_reboot();
+
+    /* A trial image proves itself: Wi-Fi joined and the loop running. */
+    if (o->buy_pending && !LIGHT_OTA_TEST_NO_BUY && wifi_state == WIFI_UP && now > OTA_HEALTHY_MS) {
+        if (light_ota_confirm()) {
+            snprintf(ota_last, sizeof(ota_last), "updated to version %lu (slot %c)",
+                     (unsigned long)o->running_version, 'A' + o->running_slot);
+            snprintf(ota_note, sizeof(ota_note), "Light %u: firmware updated, slot %c",
+                     cfg.sysid, 'A' + o->running_slot);
+            cfg.ota_slot = -1;
+            save_config();
+        }
+    }
+}
+
+/* At boot: did the last update stick? */
+static void ota_boot_report(void)
+{
+    const ota_status_t *o = light_ota_status();
+    if (cfg.ota_slot < 0) return;
+    if (o->running_slot == cfg.ota_slot) {
+        if (o->buy_pending)
+            snprintf(ota_last, sizeof(ota_last), "trying version %lu in slot %c",
+                     (unsigned long)cfg.ota_version, 'A' + cfg.ota_slot);
+        return;                           /* cleared once confirmed */
+    }
+    snprintf(ota_last, sizeof(ota_last), "update to version %lu (slot %c) was rolled back; running slot %c",
+             (unsigned long)cfg.ota_version, 'A' + cfg.ota_slot, 'A' + o->running_slot);
+    snprintf(ota_note, sizeof(ota_note), "Light %u: update rolled back to slot %c",
+             cfg.sysid, 'A' + o->running_slot);
+    cfg.ota_slot = -1;
+    save_config();
+}
+
 /* --- web API (lwIP context) ------------------------------------------------------ */
 extern const char light_page[];
 extern const unsigned light_page_len;
@@ -611,6 +737,15 @@ static void api_state(char *out, int max)
     J("\"sysid\":%u,\"assigned\":%s,\"sync\":\"%s\",\"save\":\"%s\",", cfg.sysid,
       cfg.assigned ? "true" : "false", sync_status, save_status);
     J("\"conflict\":\"%s\",", c ? c->host : "");
+    {
+        const ota_status_t *o = light_ota_status();
+        static const char *const OS[] = { "idle", "receiving", "verifying", "done", "failed" };
+        J("\"ota\":{\"slot\":\"%s\",\"version\":%lu,\"trial\":%s,\"state\":\"%s\",\"message\":\"%s\","
+          "\"received\":%lu,\"total\":%lu,\"last\":\"%s\"},",
+          o->running_slot < 0 ? "none" : o->running_slot ? "B" : "A", (unsigned long)o->running_version,
+          o->buy_pending ? "true" : "false", OS[o->state], o->message,
+          (unsigned long)o->received, (unsigned long)o->total, ota_last);
+    }
     J("\"fc\":{\"seen\":%s,\"sysid\":%u,\"armed\":%s},\"gcs\":\"%s\",",
       fc_fresh ? "true" : "false", fc_sysid, fc_armed ? "true" : "false", gcs);
     J("\"source\":\"%s\",\"temp_c\":%.2f,\"ntc_ok\":%s,\"vbat\":%.2f,", SRC_NAME[light_src],
@@ -836,7 +971,9 @@ static void status_led(uint32_t now, bool conflict)
 {
     static int shown = -1;
     bool on;
-    if (wifi_state != WIFI_UP) on = (now / 500) & 1;
+    if (light_ota_status()->state == OTA_RECEIVING || light_ota_status()->state == OTA_VERIFYING)
+        on = (now / 60) & 1;              /* firmware upload */
+    else if (wifi_state != WIFI_UP) on = (now / 500) & 1;
     else if (conflict) { uint32_t p = now % 1000; on = p < 100 || (p >= 200 && p < 300); }
     else on = !((uint32_t)(now - last_traffic_ms) < 200 && (now % 200) < 40);
     if ((int)on == shown) return;
@@ -866,6 +1003,8 @@ int main(void)
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
     light_cfg_load(&cfg, mac);
+    light_ota_init();
+    ota_boot_report();
     lm_init(&model, &cfg.cal);
     make_hostname();
 
@@ -884,6 +1023,7 @@ int main(void)
         udp_recv(hello_pcb, on_hello, NULL);
     }
     http_srv_start(HTTP_PORT, on_http);
+    http_srv_set_stream("/api/ota", ota_begin, light_ota_data, light_ota_abort);
 #if LWIP_MDNS_RESPONDER
     mdns_resp_init();
     mdns_resp_add_netif(&cyw43_state.netif[CYW43_ITF_STA], hostname);
@@ -919,6 +1059,15 @@ int main(void)
         wifi_poll(now);
         sysid_sync(now);
         telemetry(now);
+        ota_service(now);
+        if (ota_note[0]) {
+            /* Once, to the FC (its log) and the ground station: wait up to
+             * 30 s for a ground station so the message reaches it too. */
+            cyw43_arch_lwip_begin();
+            bool live = gcs_live(now);
+            cyw43_arch_lwip_end();
+            if (live || now > 30000) { send_statustext(5, ota_note, now); ota_note[0] = 0; }
+        }
 
         bool conflict;
         cyw43_arch_lwip_begin();
