@@ -81,4 +81,25 @@
 #define SLIP_DEBUG                  LWIP_DBG_OFF
 #define DHCP_DEBUG                  LWIP_DBG_OFF
 
+/* The light bridge also serves a web page and answers mDNS: more TCP send
+ * buffer, IGMP for the mDNS multicast group, and the responder's timers. */
+#ifdef LIGHT_BRIDGE_LWIP
+#undef  MEM_SIZE
+#define MEM_SIZE                    16000
+#undef  TCP_SND_BUF
+#define TCP_SND_BUF                 (4 * TCP_MSS)
+#undef  TCP_SND_QUEUELEN
+#define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
+#undef  MEMP_NUM_TCP_SEG
+#define MEMP_NUM_TCP_SEG            48
+#define MEMP_NUM_TCP_PCB            6
+#define MEMP_NUM_UDP_PCB            6
+#define LWIP_IGMP                   1
+#define LWIP_MDNS_RESPONDER         1
+#define LWIP_NUM_NETIF_CLIENT_DATA  1
+#define MDNS_RESP_USENETIF_EXTCALLBACK 1
+#define LWIP_NETIF_EXT_STATUS_CALLBACK 1
+#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 4)
+#endif
+
 #endif /* LWIPOPTS_H */
