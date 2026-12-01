@@ -64,7 +64,12 @@ void light_pwm_init(void)
     pwm_set_counter(s1, PWM_N / 2);
     pwm_set_counter(s4, 0);
     pwm_set_mask_enabled((1u << s1) | (1u << s4));
-    /* Only now, with every compare already "off", hand the pins to PWM. */
+    /* Compare levels are double-buffered and only take effect when the
+     * counter wraps. Until then an inverted output still sees the level
+     * pwm_init() wrote (0), and inverted 0 is "on": handing the pins over
+     * straight away put white (slice 1 B, counter started half way) at full
+     * current for about 1 ms at every boot. Wait for both slices to wrap. */
+    busy_wait_us(2 * 1000000 / PWM_HZ);
     for (int i = 0; i < LM_N; i++) gpio_set_function(pins[i], GPIO_FUNC_PWM);
 }
 

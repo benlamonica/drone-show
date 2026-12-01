@@ -93,7 +93,7 @@
 
 #define TEST_STEP_MS     250        /* self-test: R, G, B, W                     */
 #ifndef LIGHT_BOOT_TEST
-#define LIGHT_BOOT_TEST  0          /* 1: also run the self-test at power-up     */
+#define LIGHT_BOOT_TEST  1          /* 0: skip the self-test at power-up         */
 #endif
 #define TEST_DUTY        0.05f
 
