@@ -247,6 +247,9 @@ if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
         ${RTK_ROOT}/pico/port/light_modes.c
         ${RTK_ROOT}/pico/port/light_pwm.c
         ${RTK_ROOT}/pico/port/light_cfg.c
+        ${RTK_ROOT}/pico/port/light_cfg_codec.c
+        ${RTK_ROOT}/pico/port/wifi_mgr.c
+        ${RTK_ROOT}/pico/port/dhcp_srv.c
         ${RTK_ROOT}/pico/port/light_ota.c
         ${RTK_ROOT}/pico/port/ota_core.c
         ${RTK_ROOT}/pico/port/http_srv.c
