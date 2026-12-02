@@ -178,6 +178,118 @@ if(RTKPICO_NTRIP_PORT)
 endif()
 rtkpico_configure(drone-show-controller)
 
+# --- Wi-Fi MAVLink bridge ------------------------------------------------------
+# Flight controller UART <-> UDP and nothing else: no RTK, no GPS injection.
+# The first stage of the light controller's firmware, on the same UART pins.
+# The Wi-Fi credentials are required, and the target is skipped without them.
+if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
+  add_executable(wifi_bridge
+      ${RTK_ROOT}/pico/app/wifi_bridge.c
+      ${RTK_ROOT}/pico/port/mavlink_min.c
+  )
+  target_include_directories(wifi_bridge PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port)
+  target_link_libraries(wifi_bridge pico_stdlib hardware_uart hardware_irq hardware_pwm
+      pico_cyw43_arch_lwip_threadsafe_background)
+  pico_enable_stdio_usb(wifi_bridge 1)
+  pico_enable_stdio_uart(wifi_bridge 0)   # the UART is the flight controller link
+  target_compile_definitions(wifi_bridge PRIVATE
+      PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
+      WIFI_SSID="${RTKPICO_WIFI_SSID}"
+      WIFI_PASSWORD="${RTKPICO_WIFI_PASSWORD}")
+  if(DEFINED LIGHT_TEST_DUTY_PCT)   # e.g. -DLIGHT_TEST_DUTY_PCT=50 for a brighter self-test
+    target_compile_definitions(wifi_bridge PRIVATE LIGHT_TEST_DUTY_PCT=${LIGHT_TEST_DUTY_PCT})
+  endif()
+  pico_add_extra_outputs(wifi_bridge)
+else()
+  message(STATUS "wifi_bridge skipped: set RTKPICO_WIFI_SSID and RTKPICO_WIFI_PASSWORD")
+endif()
+
+# --- light bridge: the light controller's flight firmware -----------------------
+# MAVLink bridge + LED driver + web page. See "Light bridge" in README.md.
+if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
+  # Embed web/light.html as a C array; editing the page re-runs CMake.
+  set(LIGHT_PAGE ${RTK_ROOT}/pico/web/light.html)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LIGHT_PAGE})
+  file(READ ${LIGHT_PAGE} _page HEX)
+  string(LENGTH "${_page}" _hexlen)
+  math(EXPR _pagelen "${_hexlen} / 2")
+  string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _page "${_page}")
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/light_page.c
+       "const char light_page[] = {${_page}0};\nconst unsigned light_page_len = ${_pagelen};\n")
+  execute_process(COMMAND git -C ${RTK_ROOT} describe --always --dirty
+                  OUTPUT_VARIABLE LIGHT_FW_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+
+  # Firmware version for the boot ROM's A/B choice: minutes since 2026-01-01
+  # at configure time, so every reconfigured build is newer than the last.
+  # The firmware refuses a Wi-Fi update with the same version. Override with
+  # -DLIGHT_FW_BUILD=<n>.
+  if(NOT DEFINED LIGHT_FW_BUILD)
+    string(TIMESTAMP _now "%s" UTC)
+    math(EXPR LIGHT_FW_BUILD_NOW "(${_now} - 1767225600) / 60")
+  else()
+    set(LIGHT_FW_BUILD_NOW ${LIGHT_FW_BUILD})
+  endif()
+  math(EXPR LIGHT_FW_MAJOR "${LIGHT_FW_BUILD_NOW} >> 16")
+  math(EXPR LIGHT_FW_MINOR "${LIGHT_FW_BUILD_NOW} & 65535")
+  message(STATUS "light_bridge version ${LIGHT_FW_BUILD_NOW} (${LIGHT_FW_MAJOR}.${LIGHT_FW_MINOR})")
+
+  # light_bridge      install image for slot A, flashed over SWD (once per board)
+  # light_bridge_ota  the same firmware flagged try-before-you-buy, for Wi-Fi
+  #                   updates (POST light_bridge_ota.bin to /api/ota)
+  function(light_bridge_target name)
+    cmake_parse_arguments(LB "TBYB;NO_BUY" "" "" ${ARGN})
+    add_executable(${name}
+        ${RTK_ROOT}/pico/app/light_bridge.c
+        ${RTK_ROOT}/pico/port/mavlink_min.c
+        ${RTK_ROOT}/pico/port/mav_route.c
+        ${RTK_ROOT}/pico/port/mav_msginfo.c
+        ${RTK_ROOT}/pico/port/light_model.c
+        ${RTK_ROOT}/pico/port/light_pwm.c
+        ${RTK_ROOT}/pico/port/light_cfg.c
+        ${RTK_ROOT}/pico/port/light_ota.c
+        ${RTK_ROOT}/pico/port/ota_core.c
+        ${RTK_ROOT}/pico/port/http_srv.c
+        ${CMAKE_CURRENT_BINARY_DIR}/light_page.c
+    )
+    target_include_directories(${name} PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port)
+    target_link_libraries(${name} pico_stdlib hardware_uart hardware_irq hardware_pwm
+        hardware_adc hardware_flash hardware_watchdog pico_flash pico_sha256
+        pico_cyw43_arch_lwip_threadsafe_background pico_lwip_mdns)
+    target_compile_definitions(${name} PRIVATE
+        LIGHT_BRIDGE_LWIP=1
+        PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
+        LIGHT_FW_VERSION="${LIGHT_FW_VERSION}"
+        WIFI_SSID="${RTKPICO_WIFI_SSID}"
+        WIFI_PASSWORD="${RTKPICO_WIFI_PASSWORD}")
+    if(LB_TBYB)
+      target_compile_definitions(${name} PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
+    endif()
+    if(LB_NO_BUY)
+      target_compile_definitions(${name} PRIVATE LIGHT_OTA_TEST_NO_BUY=1)
+    endif()
+    pico_set_binary_version(${name} MAJOR ${LIGHT_FW_MAJOR} MINOR ${LIGHT_FW_MINOR})
+    pico_enable_stdio_usb(${name} 1)
+    pico_enable_stdio_uart(${name} 0)
+    pico_add_extra_outputs(${name})
+  endfunction()
+
+  light_bridge_target(light_bridge)
+  light_bridge_target(light_bridge_ota TBYB)
+  # Rollback test: an update that never accepts itself (-DLIGHT_OTA_TEST=ON).
+  option(LIGHT_OTA_TEST "Also build light_bridge_ota_nobuy, for the rollback test" OFF)
+  if(LIGHT_OTA_TEST)
+    light_bridge_target(light_bridge_ota_nobuy TBYB NO_BUY)
+  endif()
+
+  # The A/B partition table, flashed once per board with the install image
+  # (scripts/flash_light.sh).
+  add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/light_pt.bin
+      COMMAND picotool partition create ${RTK_ROOT}/pico/config/light_pt.json
+              ${CMAKE_CURRENT_BINARY_DIR}/light_pt.bin
+      DEPENDS ${RTK_ROOT}/pico/config/light_pt.json)
+  add_custom_target(light_pt ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/light_pt.bin)
+endif()
+
 # --- on-target benchmark -------------------------------------------------------
 add_executable(bench_target ${RTK_ROOT}/pico/app/bench_target.c)
 target_include_directories(bench_target PRIVATE ${RTK_ROOT}/pico/test)

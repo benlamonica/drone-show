@@ -102,10 +102,12 @@ For the first flash, power the board from the pack and hold a Raspberry Pi Debug
 on TP5-TP7 (`openocd -f interface/cmsis-dap.cfg -f target/rp2350.cfg`). After that,
 update the firmware over the flight controller UART or Wi-Fi.
 
-Planned, not built yet: field updates use the RP2350 boot ROM's two-slot (A/B) partition
-table instead of a custom bootloader. The running app receives a new image over the FC
-UART (or Wi-Fi), writes it to the spare slot and reboots. If the new image doesn't
-start, the boot ROM falls back to the old one, so a bad update can't brick a drone.
+The first flash also installs the partition table (`pico/scripts/flash_light.sh`).
+After that, firmware updates go over Wi-Fi into the RP2350 boot ROM's spare A/B slot.
+A new image only becomes permanent once it has started and joined Wi-Fi; otherwise
+the boot ROM falls back to the old one, so a bad update can't brick a drone sealed in
+its diffuser. See "Firmware updates over Wi-Fi" in `pico/README.md`. Keep the SWD pads
+reachable: they are the recovery path.
 
 ## Firmware port from the existing `pico/` code
 
