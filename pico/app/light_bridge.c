@@ -665,6 +665,7 @@ static void ota_service(uint32_t now)
     char msg[200];
 
     if (o->state == OTA_RECEIVING && light_ota_poll(ota_consumed)) {
+        o = light_ota_status();           /* the poll filled in the new version */
         cfg.ota_slot = (int8_t)o->target_slot;
         cfg.ota_version = o->new_version;
         save_config();
@@ -673,6 +674,7 @@ static void ota_service(uint32_t now)
         ota_reply(200, msg);
         ota_reboot_at = now + 800;        /* let the reply go out */
     }
+    o = light_ota_status();
     if (o->state == OTA_FAILED && !ota_replied) {
         snprintf(msg, sizeof(msg), "{\"ok\":false,\"error\":\"%s\"}", o->message);
         ota_reply(400, msg);
@@ -741,10 +743,12 @@ static void api_state(char *out, int max)
         const ota_status_t *o = light_ota_status();
         static const char *const OS[] = { "idle", "receiving", "verifying", "done", "failed" };
         J("\"ota\":{\"slot\":\"%s\",\"version\":%lu,\"trial\":%s,\"state\":\"%s\",\"message\":\"%s\","
-          "\"received\":%lu,\"total\":%lu,\"last\":\"%s\"},",
+          "\"received\":%lu,\"total\":%lu,\"last\":\"%s\",\"uptime_ms\":%lu,\"boot_type\":%u,"
+          "\"tbyb_flags\":%u,\"buy_rc\":%d,\"buy_tries\":%d},",
           o->running_slot < 0 ? "none" : o->running_slot ? "B" : "A", (unsigned long)o->running_version,
           o->buy_pending ? "true" : "false", OS[o->state], o->message,
-          (unsigned long)o->received, (unsigned long)o->total, ota_last);
+          (unsigned long)o->received, (unsigned long)o->total, ota_last, (unsigned long)t,
+          o->boot_type, o->tbyb_flags, o->buy_rc, o->buy_tries);
     }
     J("\"fc\":{\"seen\":%s,\"sysid\":%u,\"armed\":%s},\"gcs\":\"%s\",",
       fc_fresh ? "true" : "false", fc_sysid, fc_armed ? "true" : "false", gcs);

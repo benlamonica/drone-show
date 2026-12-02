@@ -35,6 +35,9 @@ typedef struct {
     bool        buy_pending;   /* booted as a trial, not yet confirmed       */
     bool        partitioned;
     uint32_t    running_version, new_version;
+    /* diagnostics */
+    uint8_t     boot_type, tbyb_flags;
+    int         buy_rc, buy_tries;
 } ota_status_t;
 
 /* Call early in main(): reads the boot ROM's boot info and the partition

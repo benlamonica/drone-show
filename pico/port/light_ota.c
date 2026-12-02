@@ -91,6 +91,8 @@ void light_ota_init(void)
     st.running_version = light_ota_build_version();
 
     if (rom_get_boot_info(&bi)) {
+        st.boot_type = bi.boot_type;
+        st.tbyb_flags = bi.tbyb_and_update_info;
         st.buy_pending = (bi.tbyb_and_update_info & BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING) != 0;
         if (bi.partition == 0 || bi.partition == 1) st.running_slot = bi.partition;
     }
@@ -136,7 +138,9 @@ bool light_ota_confirm(void)
 {
     static uint8_t work[4096] __attribute__((aligned(4)));
     if (!st.buy_pending) return false;
-    if (rom_explicit_buy(work, sizeof(work)) != BOOTROM_OK) return false;
+    st.buy_tries++;
+    st.buy_rc = rom_explicit_buy(work, sizeof(work));
+    if (st.buy_rc != BOOTROM_OK) return false;
     /* The boot ROM armed the watchdog for the trial; this firmware does not
      * otherwise use it, so make sure it is off once the image is accepted. */
     watchdog_disable();

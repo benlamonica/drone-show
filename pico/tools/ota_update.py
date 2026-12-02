@@ -68,7 +68,8 @@ def update(host, image, digest, downgrade, wait_s):
     if not j.get("ok"):
         row["result"] = "refused: %s" % j.get("error")
         return row
-    new = j["version"]
+    new = j.get("version") or None      # None: accept any version change
+    old_version = st["ota"]["version"]
     end = time.time() + wait_s
     time.sleep(3)
     while time.time() < end:
@@ -79,10 +80,10 @@ def update(host, image, digest, downgrade, wait_s):
             continue
         o = st["ota"]
         row["after"] = "%s %s" % (o["slot"], o["version"])
-        if o["version"] == new and not o["trial"]:
+        if not o["trial"] and (o["version"] == new or (new is None and o["version"] != old_version)):
             row["result"] = "updated"
             return row
-        if o["version"] != new and "rolled back" in o.get("last", ""):
+        if o["version"] == old_version and "rolled back" in o.get("last", ""):
             row["result"] = "ROLLED BACK: new image did not confirm"
             return row
         time.sleep(1)

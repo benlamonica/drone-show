@@ -27,6 +27,7 @@ typedef struct {
     bool  streaming;
     long  stream_left;          /* body bytes still to come */
     uint32_t preacked;          /* body bytes TCP already acknowledged */
+    bool  draining;             /* refused upload: read and drop the body, then reply */
     int   idle;
 } conn_t;
 
@@ -199,8 +200,14 @@ static void start_stream(conn_t *c, long clen, const char *body, int have, struc
     if (stream_conn_) err = "another upload is in progress";
     else err = stream_begin_(c->rx, clen);
     if (err) {
+        /* Read and drop the body before replying: closing on a client that is
+         * still sending makes it see a reset instead of the reason. */
         snprintf(c->out, OUT_MAX, "{\"ok\":false,\"error\":\"%s\"}", err);
-        start_reply(c, 400, "application/json", c->out, (int)strlen(c->out), false);
+        long rest = clen - have - (p ? (long)(p->tot_len - pofs) : 0);
+        if (p && pofs < p->tot_len) tcp_recved(c->pcb, (u16_t)(p->tot_len - pofs));
+        if (rest <= 0) { start_reply(c, 400, "application/json", c->out, (int)strlen(c->out), false); return; }
+        c->draining = true;
+        c->stream_left = rest;
         return;
     }
     stream_conn_ = c;
@@ -230,6 +237,17 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
     (void)err;
     if (!c) { if (p) pbuf_free(p); tcp_abort(pcb); return ERR_ABRT; }
     if (!p) { finish(c); return ERR_OK; }
+    if (c->draining) {
+        tcp_recved(pcb, p->tot_len);
+        c->stream_left -= p->tot_len;
+        c->idle = 0;
+        pbuf_free(p);
+        if (c->stream_left <= 0) {
+            c->draining = false;
+            start_reply(c, 400, "application/json", c->out, (int)strlen(c->out), false);
+        }
+        return ERR_OK;
+    }
     if (c->streaming) {
         /* Body of an upload: pass it on, but leave the TCP window closed
          * until the application has written it (http_stream_consumed). */

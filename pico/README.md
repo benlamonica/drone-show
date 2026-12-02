@@ -379,7 +379,9 @@ calibration survive. Older settings are migrated automatically. Don't
 8. The web page and `/api/state` (`ota`) show the running slot, version, any
    trial in progress and the result of the last update. A `STATUSTEXT` reports
    "firmware updated" or "update rolled back" to the FC log and the ground
-   station.
+   station. `ota` also carries diagnostics: `uptime_ms`, `boot_type` (4 =
+   flash-update boot), `tbyb_flags`, and `buy_rc` / `buy_tries` from the accept
+   call.
 
 **The fleet:**
 
