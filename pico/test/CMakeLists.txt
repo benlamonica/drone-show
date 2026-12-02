@@ -111,6 +111,15 @@ target_include_directories(test_light_modes PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${
 target_link_libraries(test_light_modes PRIVATE ${M_LIB})
 add_test(NAME test_light_modes COMMAND test_light_modes)
 
+# Wi-Fi networks, setup hotspot, settings migration, DHCP replies.
+add_executable(test_wifi ${CMAKE_CURRENT_LIST_DIR}/test_wifi.c ${CMAKE_CURRENT_LIST_DIR}/test_util.c
+    ${RTK_ROOT}/pico/port/wifi_mgr.c ${RTK_ROOT}/pico/port/light_cfg_codec.c ${RTK_ROOT}/pico/port/light_model.c
+    ${RTK_ROOT}/pico/port/dhcp_srv.c)
+target_include_directories(test_wifi PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${RTK_ROOT}/pico/port)
+target_compile_definitions(test_wifi PRIVATE DHCP_SRV_HOST_TEST)
+target_link_libraries(test_wifi PRIVATE ${M_LIB})
+add_test(NAME test_wifi COMMAND test_wifi)
+
 # Wi-Fi firmware update writer against a RAM flash.
 add_executable(test_ota ${CMAKE_CURRENT_LIST_DIR}/test_ota.c ${CMAKE_CURRENT_LIST_DIR}/test_util.c
     ${RTK_ROOT}/pico/port/ota_core.c)
