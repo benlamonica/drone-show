@@ -202,6 +202,8 @@ back to broadcasting heartbeats.
 | 255 | 3 | R, G, B | colour; white is synthesised from the grey part using the calibrated W mix |
 | 255 | 4 | R, G, B, W | colour with explicit white |
 | 255 | 5 | R, G, B, W, fade | as above, fading over `fade` x 10 ms |
+| 250 | 3 | on, brightness, period s | colour cycle (see below) |
+| 251 | 1 | on | direction mode (see below) |
 | others | | | ignored |
 
 All values are 0-255. Example with pymavlink, setting drone 12 to dim red:
@@ -317,6 +319,82 @@ constructor before `main()`. The PWM takes over only after both slices have
 wrapped once: compare levels are double-buffered, and an inverted output still
 holds pwm_init()'s level 0 ("on") until the first wrap, which used to flash
 white at full current for about 1 ms at every boot.
+
+### Colour cycle and direction mode
+
+Two automatic modes sit on top of whatever colour the show, `LED_CONTROL` or
+the web page last set. Highest priority first:
+
+| Mode | Turned on by | Shows |
+|---|---|---|
+| Direction | the RC switch, the web page, or `LED_CONTROL` pattern 251 | red flying away from home, blue flying back, brighter further out |
+| Colour cycle | the web page, or `LED_CONTROL` pattern 250 | a smooth sweep through every hue, at a set brightness and period |
+| Base colour | show stream, `LED_CONTROL` 0/255, web sliders | as before |
+
+When a mode ends, the base colour comes back. Picking a colour on the web page
+stops the colour cycle. The gamma, calibration, power budget and temperature
+derating apply to everything. The active mode is shown on the web page and
+sent once a second as `NAMED_VALUE_INT` `LEDMODE`:
+
+| Value | Mode |
+|---|---|
+| 0 | off |
+| 1 | show |
+| 2 | `LED_CONTROL` |
+| 3 | web |
+| 4 | self-test |
+| 5 | colour cycle |
+| 6 | direction |
+
+**Direction mode.**
+- **Colour:** the radial speed is the horizontal velocity projected on the
+  direction from home, `(vN dN + vE dE) / |d|`. Above +0.5 m/s it shows red,
+  below -0.5 m/s blue. In between it keeps the last colour, so hovering or
+  circling doesn't flicker; before the first decision it is dim white.
+- **Brightness:** it rises from "At home" (default 10 %) to full at "Full at"
+  (default 100 m).
+- **No data:** with no GPS position or no home, it shows a slow dim purple
+  pulse.
+- **Inputs:** `GLOBAL_POSITION_INT` and `HOME_POSITION` from the FC. While the
+  mode is enabled, the bridge checks every 2 s that position (and the switch
+  channel) arrive at least 4 times a second. If not, it sends
+  `MAV_CMD_SET_MESSAGE_INTERVAL` for 5 Hz. That setting is per link on
+  ArduPilot, and this link is also the ground station's, so the bridge only
+  ever raises a rate, never lowers one. It asks for `HOME_POSITION` with
+  `MAV_CMD_REQUEST_MESSAGE` until home is known, then every 30 s. ArduPilot
+  also sends it when home moves.
+
+**The switch.** No FC-side binding is needed. ArduPilot reports every RC
+channel in `RC_CHANNELS`, and the bridge reads the switch channel from that
+on the UART. Setup:
+1. In EdgeTX, Model > Mixes, put a two-position switch on a free channel, for
+   example channel 10 (high = on). ELRS sends channels 5-12 in Hybrid mode,
+   and up to 16 with a 16-channel packet rate.
+2. On the FC, set that channel's `RCn_OPTION 0` (e.g. `RC10_OPTION 0`) so
+   ArduPilot doesn't act on it.
+3. On the light controller's page, under Direction mode, set "Switch ch" to 10
+   and "On above" to 1700 µs, then Save. The page shows the switch position
+   live.
+
+If `RC_CHANNELS` stops (link lost), the mode keeps the switch's last position.
+
+**On the bench**, the Preview buttons (`POST /api/dirsim`, with `n`, `e`, `vn`,
+`ve` in metres and m/s, `nohome=1` or `off=1`) feed a made-up position for
+15 s, so you can see the colours without flying.
+
+**API.**
+
+| Request | Parameters |
+|---|---|
+| `POST /api/demo` | `on` (0/1), `bright` (1-255), `period` (s) |
+| `POST /api/direction` | `web` (0/1 to force it on or off), `rc` (channel, 0 = none), `thresh` (µs), `max` (m), `min` (%), `save=1` |
+
+**`LED_CONTROL`.**
+
+| `pattern` | `custom_bytes` | Effect |
+|---|---|---|
+| 250 | on, brightness, period s | colour cycle (`[1, 80, 10]`, or `[0]` to stop) |
+| 251 | on | direction mode (`[1]` on, `[0]` off). The RC switch still turns it on independently |
 
 ### Firmware updates over Wi-Fi
 

@@ -35,6 +35,27 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;p
 <button onclick="setAll(0,0,0,20)">White 20</button><button onclick="post('/api/test','')">Self-test</button></div>
 </div>
 
+<div class="card"><h2>Colour cycle</h2>
+<div class="k">Sweeps through every hue until stopped. Picking a colour above also stops it.</div>
+<div class="row"><span>Brightness</span><input type="range" id="db" min="1" max="255" value="64"><span class="v" id="dbv">64</span></div>
+<div class="row"><span>Period</span><input type="range" id="dp" min="2" max="60" value="10"><span class="v" id="dpv">10 s</span></div>
+<div class="bar"><button class="p" id="dbtn" onclick="demoToggle()">Start</button></div>
+</div>
+
+<div class="card"><h2>Direction mode</h2>
+<div class="k">Red while flying away from home, blue while flying back, brighter further out. A dim purple pulse means no GPS position or home yet. On with the RC switch below, or the button.</div>
+<div class="grid" id="dirst"></div>
+<div class="row"><span>Switch ch</span><input type="number" id="drc" min="0" max="18"><span class="k">0 = none</span></div>
+<div class="row"><span>On above</span><input type="number" id="dth" min="900" max="2100" step="10"><span class="k">&micro;s</span></div>
+<div class="row"><span>Full at</span><input type="number" id="dmax" min="5" max="2000"><span class="k">m</span></div>
+<div class="row"><span>At home</span><input type="number" id="dmin" min="0" max="100"><span class="k">%</span></div>
+<div class="bar"><button class="p" onclick="dirSave()">Save</button><button id="dweb" onclick="dirWeb()">Turn on</button></div>
+<div class="k" style="margin-top:8px">Preview on the bench (15 s each):</div>
+<div class="bar"><button onclick="sim('n=20&vn=3')">Away, 20 m</button><button onclick="sim('n=80&vn=3')">Away, 80 m</button>
+<button onclick="sim('n=20&vn=-3')">Towards, 20 m</button><button onclick="sim('n=80&vn=-3')">Towards, 80 m</button>
+<button onclick="sim('nohome=1')">No home</button><button onclick="sim('off=1')">End preview</button></div>
+</div>
+
 <div class="card"><h2>Calibration</h2>
 <div class="k">Gains balance the four strings (white point). White mix is used for commands that carry no W (Skybrush RGB, LED_CONTROL with 3 bytes).</div>
 <div class="row"><span>Red</span><input type="range" id="cr" min="0" max="100"><span class="v" id="crv"></span></div>
@@ -97,6 +118,15 @@ function upload(){const f=$('fwf').files[0];if(!f){alert('Choose light_bridge_ot
    if(j.ok){$('fwmsg').textContent='Written to slot '+j.slot+', version '+j.version+'. Rebooting and testing it...';fwWait=j.version}
    else $('fwmsg').textContent='Not updated: '+(j.error||x.status)};
   x.onerror=()=>$('fwmsg').textContent='Upload failed (connection lost). Nothing was changed.';x.send(d)})}
+let demoOn=false,dirWebOn=false,dirInit=0;
+function demoSend(on){post('/api/demo',`on=${on}&bright=${$('db').value}&period=${$('dp').value}`)}
+function demoToggle(){demoOn=!demoOn;demoSend(demoOn?1:0)}
+['db','dp'].forEach(k=>$(k).addEventListener('input',()=>{$('dbv').textContent=$('db').value;$('dpv').textContent=$('dp').value+' s';
+ clearTimeout(demoSend.t);demoSend.t=setTimeout(()=>demoSend(demoOn?1:0),120)}));
+function dirSave(){post('/api/direction',`rc=${$('drc').value}&thresh=${$('dth').value}&max=${$('dmax').value}&min=${$('dmin').value}&save=1`)
+ .then(j=>alert(j.ok?'Saved':'Not saved: '+(j.error||'?')))}
+function dirWeb(){post('/api/direction','web='+(dirWebOn?0:1))}
+function sim(q){post('/api/dirsim',q)}
 function cell(k,v,cls){return`<div><div class="k">${k}</div><div class="v ${cls||''}">${v}</div></div>`}
 function tick(){fetch('/api/state').then(r=>r.json()).then(s=>{
  document.title=$('title').textContent=s.hostname+' (drone '+s.sysid+(s.assigned?'':', not assigned')+')';
@@ -112,6 +142,14 @@ function tick(){fetch('/api/state').then(r=>r.json()).then(s=>{
  $('msgs').innerHTML=m.map(x=>`<p class="warn">${x}</p>`).join('');
  if(!calInit){calInit=1;$('cr').value=Math.round(s.cal.r*100);$('cg').value=Math.round(s.cal.g*100);$('cb').value=Math.round(s.cal.b*100);
   $('cw').value=Math.round(s.cal.w*100);$('cm').value=Math.round(s.cal.mix*100);$('cp').value=s.cal.budget;calShow();$('sid').value=s.sysid}
+ const d=s.dir;demoOn=s.demo.on;dirWebOn=d.web;$('dbtn').textContent=demoOn?'Stop':'Start';$('dweb').textContent=d.web?'Turn off':'Turn on';
+ if(!dirInit){dirInit=1;$('drc').value=d.rc;$('dth').value=d.thresh;$('dmax').value=d.max_m;$('dmin').value=d.min_pct;
+  $('db').value=s.demo.bright;$('dp').value=s.demo.period_s;$('dbv').textContent=s.demo.bright;$('dpv').textContent=s.demo.period_s+' s'}
+ $('dirst').innerHTML=cell('State',d.active?(d.sim?'on (preview)':'on'):'off',d.active?'good':'')
+  +cell('Switch',d.rc?(d.rc_age_ms||d.rc_us?d.rc_us+' &micro;s':'not seen'):'none')
+  +cell('Home / position',(d.home?'home':'no home')+' / '+(d.pos?'GPS':'no GPS'),d.home&&d.pos?'':'warn')
+  +cell('Distance',d.valid?d.dist_m.toFixed(1)+' m':'-')+cell('Radial speed',d.valid?d.radial.toFixed(2)+' m/s':'-')
+  +cell('Showing',d.active?(d.valid?(d.sense>0?'red (away)':d.sense<0?'blue (towards)':'white (not moving yet)'):'purple (no data)'):'-');
  const o=s.ota;$('fwi').innerHTML=cell('Running slot',o.slot)+cell('Version',o.version)+cell('Build',s.fw)
   +cell('State',o.trial?'trial: confirming...':o.state,o.trial?'warn':'')+cell('Last update',o.last||'-');
  if(o.state=='receiving')$('fwp').value=o.received*100/Math.max(1,o.total);

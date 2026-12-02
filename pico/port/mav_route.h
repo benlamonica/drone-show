@@ -27,11 +27,21 @@ extern "C" {
 #define LED_CONTROL_PATTERN_OFF         0
 #define LED_CONTROL_PATTERN_CUSTOM    255
 
+/* LED_CONTROL patterns for the automatic modes (custom_bytes[0] 1 = on) */
+#define LED_CONTROL_PATTERN_DEMO      250   /* bytes: on, brightness, period s */
+#define LED_CONTROL_PATTERN_DIRECTION 251   /* bytes: on                       */
+
+typedef enum { LCMD_COLOUR = 0, LCMD_DEMO, LCMD_DIRECTION } light_cmd_kind_t;
+
 /* One light command, whatever its source. */
 typedef struct {
     uint8_t  r, g, b, w;
     bool     has_w;      /* false: synthesise white from RGB (see light_model) */
     uint16_t fade_ms;
+    light_cmd_kind_t kind;  /* COLOUR, or switching a mode: */
+    bool     mode_on;
+    uint8_t  bright;     /* demo brightness, 0 = keep                          */
+    uint8_t  period_s;   /* demo period, 0 = keep                              */
 } light_cmd_t;
 
 typedef enum {
@@ -57,8 +67,19 @@ int            mavr_target_system(const uint8_t *f);
 /* LED_CONTROL (#186) in this project's format, see pico/README.md:
  *   pattern 0                 -> off
  *   pattern 255, custom_len>=3 -> custom_bytes R, G, B [, W [, fade 10 ms]]
+ *   pattern 250                -> colour cycle: on, brightness, period s
+ *   pattern 251                -> direction mode: on
  * Returns MAVR_LIGHT with *cmd set, MAVR_IGNORE for any other pattern. */
 mavr_action_t  mavr_parse_led_control(const uint8_t *f, light_cmd_t *cmd);
+
+/* Telemetry the light modes need, decoded from the FC's frames. */
+#define MAVLINK_MSG_GLOBAL_POSITION_INT 33
+#define MAVLINK_MSG_RC_CHANNELS         65
+#define MAVLINK_MSG_HOME_POSITION      242
+bool mavr_parse_global_position(const uint8_t *f, int32_t *lat, int32_t *lon, float *vn, float *ve);
+bool mavr_parse_home(const uint8_t *f, int32_t *lat, int32_t *lon);
+/* RC channel 1..18 in microseconds, 0 if absent or not this message. */
+uint16_t mavr_rc_channel(const uint8_t *f, int ch);
 
 /* Skybrush show firmware's DEBUG_VECT "rgb" (x, y, z in 0..1). */
 bool           mavr_parse_debug_vect_rgb(const uint8_t *f, light_cmd_t *cmd);

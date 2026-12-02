@@ -18,6 +18,12 @@ typedef struct {
      * version 2; older configs load with "none". */
     int8_t      ota_slot;
     uint32_t    ota_version;
+    /* Direction mode (config version 3; zero in older configs means
+     * "defaults", see light_bridge.c). */
+    uint8_t     dir_rc_ch;       /* RC channel of the switch, 0 = none       */
+    uint16_t    dir_rc_thresh;   /* switch on above this, microseconds        */
+    float       dir_max_m;       /* full brightness at this distance          */
+    float       dir_min_frac;    /* brightness at home                        */
 } light_cfg_t;
 
 /* Load, or fill defaults (id derived from the MAC) if the sector is blank or
