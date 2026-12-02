@@ -102,6 +102,22 @@ add_executable(test_light_bridge ${CMAKE_CURRENT_LIST_DIR}/test_light_bridge.c
 target_include_directories(test_light_bridge PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${RTK_ROOT}/pico/port)
 target_link_libraries(test_light_bridge PRIVATE ${M_LIB})
 add_test(NAME test_light_bridge COMMAND test_light_bridge)
+
+# Wi-Fi firmware update writer against a RAM flash.
+add_executable(test_ota ${CMAKE_CURRENT_LIST_DIR}/test_ota.c ${CMAKE_CURRENT_LIST_DIR}/test_util.c
+    ${RTK_ROOT}/pico/port/ota_core.c)
+target_include_directories(test_ota PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${RTK_ROOT}/pico/port)
+target_link_libraries(test_ota PRIVATE ${M_LIB})
+add_test(NAME test_ota COMMAND test_ota)
+
+# The A/B partition table: slots where light_ota and flash_light.sh expect
+# them, the settings sector outside both. Needs picotool.
+find_package(Python3 COMPONENTS Interpreter)
+find_program(PICOTOOL picotool)
+if(Python3_FOUND AND PICOTOOL)
+  add_test(NAME test_light_pt COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/test_light_pt.py
+           ${PICOTOOL} ${RTK_ROOT}/pico/config/light_pt.json)
+endif()
 rtkpico_host_config("")
 rtkpico_host_config(_glo RTKPICO_NO_GAL RTKPICO_ENABLE_GLO)
 
