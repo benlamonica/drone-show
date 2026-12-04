@@ -17,6 +17,10 @@
 *     STATUSTEXT warnings when temperature derating starts or cuts the LEDs.
 *   - Announces itself to the other light controllers (UDP 14560) so id
 *     clashes show up on the web page and the status LED.
+*   - Two automatic colour modes on top of whatever else is showing: a
+*     colour cycle (web page / LED_CONTROL 250) and direction mode, red flying
+*     away from home and blue towards it (an RC switch, the web page or
+*     LED_CONTROL 251); see port/light_modes.h.
 *   - Updates its own firmware over Wi-Fi (POST /api/ota) into the other A/B
 *     slot, and only keeps the new image once it has proved healthy; see
 *     port/light_ota.h.
@@ -50,6 +54,7 @@
 #include "light_cfg.h"
 #include "http_srv.h"
 #include "light_ota.h"
+#include "light_modes.h"
 #include <stdlib.h>
 
 #if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD)
@@ -89,6 +94,10 @@
 #define MSG_COMMAND_LONG       76
 #define MSG_NAMED_VALUE_FLOAT 251
 #define MSG_STATUSTEXT        253
+#define MSG_NAMED_VALUE_INT   252
+#define CRC_NAMED_VALUE_INT    44
+#define MAV_CMD_SET_MESSAGE_INTERVAL 511
+#define MAV_CMD_REQUEST_MESSAGE      512
 #define CRC_PARAM_SET         168
 #define CRC_COMMAND_LONG      152
 #define CRC_NAMED_VALUE_FLOAT 170
@@ -155,9 +164,29 @@ static uint8_t       mac[6];
 static char          mac_str[18], hostname[24];
 static mav_tx_t      tx;
 
-typedef enum { SRC_NONE, SRC_SHOW, SRC_GCS, SRC_WEB, SRC_TEST } light_src_t;
-static const char *const SRC_NAME[] = { "none", "Skybrush (FC)", "LED_CONTROL", "web page", "self-test" };
+/* Also the LEDMODE value sent to the ground (NAMED_VALUE_INT). */
+typedef enum { SRC_NONE, SRC_SHOW, SRC_GCS, SRC_WEB, SRC_TEST, SRC_DEMO, SRC_DIRECTION } light_src_t;
+static const char *const SRC_NAME[] = { "none", "Skybrush (FC)", "LED_CONTROL", "web page", "self-test",
+                                        "colour cycle", "direction" };
 static light_src_t   light_src;
+
+/* Layers, highest first: direction mode (switch, web or LED_CONTROL 251),
+ * the colour cycle, then the base colour from the show, LED_CONTROL or the
+ * web page. The base is remembered so it comes back when a mode ends. */
+static light_cmd_t   base_cmd = { .has_w = true };
+static light_src_t   base_src;
+static bool          demo_on;
+static uint8_t       demo_bright = 64;
+static uint32_t      demo_period_ms = 10000, demo_t0;
+static bool          dir_forced;           /* web page or LED_CONTROL 251 */
+static dir_input_t   dir_in;
+static dir_state_t   dir_st;
+static uint16_t      rc_us;                /* the switch channel, last seen */
+static uint32_t      rc_ms, gpi_count, rc_count, home_ms;
+static dir_input_t   dir_sim;              /* bench preview, /api/dirsim  */
+static uint32_t      dir_sim_until;
+static bool          dir_was_active;
+#define DIR_SIM_MS   15000
 static uint32_t      show_last_ms, test_start_ms, web_last_ms;
 #define WEB_HOLD_MS     30000      /* web colour wins over the show this long */
 static bool          test_running;
@@ -170,6 +199,8 @@ static uint32_t          applied_seq;
 static volatile bool     pend_test, pend_cal, pend_cal_save, pend_sysid;
 static light_cal_t       pend_cal_val;
 static volatile uint8_t  pend_sysid_val;
+static volatile bool     pend_dir, pend_dir_save;
+static light_cfg_t       pend_dir_cfg;
 static const char       *save_status = "";
 
 /* flight controller */
@@ -465,6 +496,103 @@ static void send_reboot(uint32_t now)
     send_ours(MSG_COMMAND_LONG, CRC_COMMAND_LONG, p, sizeof(p), false, true, now);
 }
 
+/* --- light layers ----------------------------------------------------------------- */
+static bool overlay_active(void) { return light_src == SRC_DEMO || light_src == SRC_DIRECTION; }
+
+/* A new base colour: shown now unless a mode is on top. */
+static void set_base(const light_cmd_t *c, light_src_t src, uint32_t now)
+{
+    base_cmd = *c;
+    base_src = src;
+    if (!overlay_active() && light_src != SRC_TEST) {
+        lm_command(&model, c, now);
+        light_src = src;
+    }
+}
+
+static void send_command_long(uint16_t command, float p1, float p2, uint32_t now)
+{
+    uint8_t p[33] = {0};
+    memcpy(p, &p1, 4);
+    memcpy(p + 4, &p2, 4);
+    memcpy(p + 28, &command, 2);
+    p[30] = fc_sysid;
+    p[31] = 1;
+    send_ours(MSG_COMMAND_LONG, CRC_COMMAND_LONG, p, sizeof(p), false, true, now);
+}
+
+static bool dir_wanted(uint32_t now)
+{
+    return dir_forced || cfg.dir_rc_ch || (int32_t)(dir_sim_until - now) > 0;
+}
+
+/* Every 2 s while direction mode could be needed: make sure the FC sends the
+ * position (and the switch channel) on this link often enough, and that we
+ * know home. SET_MESSAGE_INTERVAL is per link on ArduPilot, and this link is
+ * also the ground station's, so only ever raise a rate that is too low;
+ * never lower one the ground station asked for. */
+static void dir_streams(uint32_t now)
+{
+    static uint32_t at, home_req_at;
+    bool fc_fresh = fc_seen && (uint32_t)(now - fc_hb_ms) < FC_TIMEOUT_MS;
+    if ((uint32_t)(now - at) < 2000) return;
+    uint32_t gpi = gpi_count, rc = rc_count;
+    gpi_count = rc_count = 0;
+    at = now;
+    if (!fc_fresh || !(dir_forced || cfg.dir_rc_ch)) return;
+    if (gpi < 8) send_command_long(MAV_CMD_SET_MESSAGE_INTERVAL, MAVLINK_MSG_GLOBAL_POSITION_INT, 200000, now);
+    if (cfg.dir_rc_ch && rc < 8) send_command_long(MAV_CMD_SET_MESSAGE_INTERVAL, MAVLINK_MSG_RC_CHANNELS, 200000, now);
+    if ((uint32_t)(now - home_req_at) >= (dir_in.home_ok ? 30000u : 4000u)) {
+        home_req_at = now;
+        send_command_long(MAV_CMD_REQUEST_MESSAGE, MAVLINK_MSG_HOME_POSITION, 0, now);
+    }
+}
+
+static light_layer_t current_layer(uint32_t now)
+{
+    layer_in_t l = {
+        .dir_forced = dir_forced, .dir_preview = (int32_t)(dir_sim_until - now) > 0,
+        .rc_ch = cfg.dir_rc_ch, .rc_seen = rc_ms != 0, .rc_us = rc_us, .rc_thresh = cfg.dir_rc_thresh,
+        .demo_on = demo_on,
+    };
+    return light_select(&l);
+}
+
+/* Called at 100 Hz: put the highest active layer on the LEDs. */
+static void layers(uint32_t now)
+{
+    static light_cmd_t last;
+    light_cmd_t c;
+    if (light_src == SRC_TEST) return;
+    light_layer_t layer = current_layer(now);
+    bool dir = layer == LAYER_DIRECTION;
+    if (dir != dir_was_active) {
+        char txt[51];
+        snprintf(txt, sizeof(txt), "Light %u: direction mode %s", cfg.sysid, dir ? "on" : "off");
+        send_statustext(6, txt, now);
+        dir_was_active = dir;
+        memset(&dir_st, 0, sizeof(dir_st));
+    }
+    if (dir) {
+        dir_cfg_t dc = { cfg.dir_max_m, cfg.dir_min_frac, 0.5f };
+        const dir_input_t *in = (int32_t)(dir_sim_until - now) > 0 ? &dir_sim : &dir_in;
+        dir_update(&dir_st, in, &dc, now, &c);
+        if (light_src != SRC_DIRECTION || memcmp(&c, &last, sizeof(c))) lm_command(&model, &c, now);
+        light_src = SRC_DIRECTION;
+    } else if (layer == LAYER_DEMO) {
+        demo_colour(now - demo_t0, demo_period_ms, demo_bright, &c);
+        lm_command(&model, &c, now);
+        light_src = SRC_DEMO;
+    } else if (overlay_active()) {
+        light_cmd_t b = base_cmd;            /* a mode ended: back to the base */
+        b.fade_ms = 300;
+        lm_command(&model, &b, now);
+        light_src = base_src;
+        memset(&c, 0, sizeof(c));
+    }
+    last = c;
+}
+
 /* --- flight controller traffic -------------------------------------------------- */
 static void handle_fc_frame(const uint8_t *f, uint16_t len, uint32_t now)
 {
@@ -486,14 +614,28 @@ static void handle_fc_frame(const uint8_t *f, uint16_t len, uint32_t now)
         memcpy(fc_param_name, pl + 8, 16);
         fc_param_name[16] = 0;
         fc_param_ms = now;
+    } else if (id == MAVLINK_MSG_GLOBAL_POSITION_INT) {
+        if (mavr_parse_global_position(f, &dir_in.lat, &dir_in.lon, &dir_in.vn, &dir_in.ve)) {
+            dir_in.pos_ok = dir_in.lat != 0 || dir_in.lon != 0;     /* 0,0 = no fix */
+            dir_in.pos_ms = now;
+            gpi_count++;
+        }
+    } else if (id == MAVLINK_MSG_HOME_POSITION) {
+        if (mavr_parse_home(f, &dir_in.home_lat, &dir_in.home_lon)) {
+            dir_in.home_ok = dir_in.home_lat != 0 || dir_in.home_lon != 0;
+            home_ms = now;
+        }
+    } else if (id == MAVLINK_MSG_RC_CHANNELS) {
+        rc_count++;
+        if (cfg.dir_rc_ch) {
+            uint16_t v = mavr_rc_channel(f, cfg.dir_rc_ch);
+            if (v) { rc_us = v; rc_ms = now; }
+        }
     } else if (mavr_parse_debug_vect_rgb(f, &cmd)) {
         /* The show firmware's light stream is for us, not for the ground. */
         cmd.fade_ms = 0;
-        bool web_hold = light_src == SRC_WEB && (uint32_t)(now - web_last_ms) < WEB_HOLD_MS;
-        if (!web_hold && light_src != SRC_TEST) {
-            lm_command(&model, &cmd, now);
-            light_src = SRC_SHOW;
-        }
+        bool web_hold = base_src == SRC_WEB && (uint32_t)(now - web_last_ms) < WEB_HOLD_MS;
+        if (!web_hold) set_base(&cmd, SRC_SHOW, now);
         show_last_ms = now;
         fc_lights++;
         return;
@@ -752,6 +894,21 @@ static void api_state(char *out, int max)
     }
     J("\"fc\":{\"seen\":%s,\"sysid\":%u,\"armed\":%s},\"gcs\":\"%s\",",
       fc_fresh ? "true" : "false", fc_sysid, fc_armed ? "true" : "false", gcs);
+    {
+        uint32_t tt = t;
+        bool sim = (int32_t)(dir_sim_until - tt) > 0;
+        const dir_input_t *in = sim ? &dir_sim : &dir_in;
+        J("\"demo\":{\"on\":%s,\"bright\":%u,\"period_s\":%lu},", demo_on ? "true" : "false", demo_bright,
+          (unsigned long)(demo_period_ms / 1000));
+        J("\"dir\":{\"active\":%s,\"web\":%s,\"sim\":%s,\"rc\":%u,\"thresh\":%u,\"rc_us\":%u,\"rc_age_ms\":%lu,"
+          "\"max_m\":%.0f,\"min_pct\":%.0f,\"home\":%s,\"pos\":%s,\"pos_age_ms\":%lu,\"valid\":%s,"
+          "\"dist_m\":%.1f,\"radial\":%.2f,\"sense\":%d},",
+          light_src == SRC_DIRECTION ? "true" : "false", dir_forced ? "true" : "false", sim ? "true" : "false",
+          cfg.dir_rc_ch, cfg.dir_rc_thresh, rc_us, (unsigned long)(rc_ms ? tt - rc_ms : 0),
+          (double)cfg.dir_max_m, (double)(cfg.dir_min_frac * 100.0f), in->home_ok ? "true" : "false",
+          in->pos_ok ? "true" : "false", (unsigned long)(in->pos_ms ? tt - in->pos_ms : 0),
+          dir_st.valid ? "true" : "false", (double)dir_st.dist_m, (double)dir_st.radial, (int)dir_st.sense);
+    }
     J("\"source\":\"%s\",\"temp_c\":%.2f,\"ntc_ok\":%s,\"vbat\":%.2f,", SRC_NAME[light_src],
       (double)temp, ntc_ok ? "true" : "false", (double)light_sense_vbat());
     J("\"derate\":%.3f,\"cap\":%.3f,\"req_w\":%.3f,\"out_w\":%.3f,\"avg_w\":%.3f,",
@@ -843,6 +1000,73 @@ static void on_http(const char *method, const char *path, const char *params,
             pend_sysid = true;
             snprintf(out, (size_t)max, "{\"ok\":true}");
         }
+    } else if (post && !strcmp(path, "/api/demo")) {
+        long on = -1, v;
+        light_cmd_t c = {0};
+        c.kind = LCMD_DEMO;
+        http_param_int(params, "on", &on);
+        c.mode_on = on < 0 ? demo_on : on != 0;
+        if (http_param_int(params, "bright", &v)) c.bright = (uint8_t)(v < 1 ? 1 : v > 255 ? 255 : v);
+        if (http_param_int(params, "period", &v)) c.period_s = (uint8_t)(v < 1 ? 1 : v > 120 ? 120 : v);
+        pend_cmd = c;
+        pend_src = SRC_WEB;
+        pend_seq++;
+        snprintf(out, (size_t)max, "{\"ok\":true}");
+    } else if (post && !strcmp(path, "/api/direction")) {
+        long v;
+        float f;
+        light_cfg_t d = cfg;
+        if (http_param_int(params, "rc", &v)) d.dir_rc_ch = (uint8_t)(v < 0 ? 0 : v > 18 ? 0 : v);
+        if (http_param_int(params, "thresh", &v)) d.dir_rc_thresh = (uint16_t)(v < 900 ? 900 : v > 2100 ? 2100 : v);
+        if (http_param_float(params, "max", &f)) d.dir_max_m = fminf(fmaxf(f, 5.0f), 2000.0f);
+        if (http_param_float(params, "min", &f)) d.dir_min_frac = fminf(fmaxf(f / 100.0f, 0.0f), 1.0f);
+        long save = 0;
+        http_param_int(params, "save", &save);
+        if (save && fc_armed_now()) {
+            r->status = 409;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"FC is armed\"}");
+            return;
+        }
+        if (http_param_int(params, "web", &v)) {
+            light_cmd_t c = {0};
+            c.kind = LCMD_DIRECTION;
+            c.mode_on = v != 0;
+            pend_cmd = c;
+            pend_src = SRC_WEB;
+            pend_seq++;
+        }
+        pend_dir_cfg = d;
+        pend_dir_save = save != 0;
+        pend_dir = true;
+        snprintf(out, (size_t)max, "{\"ok\":true}");
+    } else if (post && !strcmp(path, "/api/dirsim")) {
+        /* Bench preview of direction mode: a made-up position for 15 s. */
+        float n = 0, e = 0, vn = 0, ve = 0;
+        long nohome = 0, off = 0;
+        http_param_float(params, "n", &n);
+        http_param_float(params, "e", &e);
+        http_param_float(params, "vn", &vn);
+        http_param_float(params, "ve", &ve);
+        http_param_int(params, "nohome", &nohome);
+        http_param_int(params, "off", &off);
+        if (off) {
+            dir_sim_until = 0;
+        } else {
+            const int32_t hlat = 300000000, hlon = 0;        /* anywhere will do */
+            uint32_t t = now_ms();
+            memset(&dir_sim, 0, sizeof(dir_sim));
+            dir_sim.home_ok = !nohome;
+            dir_sim.home_lat = hlat;
+            dir_sim.home_lon = hlon;
+            dir_sim.pos_ok = true;
+            dir_sim.lat = hlat + (int32_t)lroundf(n * 89.9322f);           /* 1e7 deg per metre north */
+            dir_sim.lon = hlon + (int32_t)lroundf(e * 89.9322f / 0.866025f); /* at 30 N */
+            dir_sim.vn = vn;
+            dir_sim.ve = ve;
+            dir_sim.pos_ms = t;
+            dir_sim_until = t + DIR_SIM_MS;
+        }
+        snprintf(out, (size_t)max, "{\"ok\":true}");
     } else if (post && !strcmp(path, "/api/test")) {
         pend_test = true;
         snprintf(out, (size_t)max, "{\"ok\":true}");
@@ -867,10 +1091,19 @@ static void apply_pending(uint32_t now)
         light_src_t src = pend_src;
         applied_seq = pend_seq;
         restore_interrupts(s);
-        test_running = false;
-        lm_command(&model, &c, now);
-        light_src = src;
-        if (src == SRC_WEB) web_last_ms = now;
+        if (c.kind == LCMD_DEMO) {
+            if (c.bright) demo_bright = c.bright;
+            if (c.period_s) demo_period_ms = c.period_s * 1000u;
+            if (c.mode_on && !demo_on) demo_t0 = now;
+            demo_on = c.mode_on;
+        } else if (c.kind == LCMD_DIRECTION) {
+            dir_forced = c.mode_on;
+        } else {
+            test_running = false;
+            if (src == SRC_WEB) { web_last_ms = now; demo_on = false; }   /* a picked colour ends the cycle */
+            if (light_src == SRC_TEST) light_src = SRC_NONE;
+            set_base(&c, src, now);
+        }
     }
     if (pend_test) {
         pend_test = false;
@@ -883,6 +1116,15 @@ static void apply_pending(uint32_t now)
         cfg.cal = pend_cal_val;
         lm_set_cal(&model, &cfg.cal);
         if (pend_cal_save) save_config();
+    }
+    if (pend_dir) {
+        pend_dir = false;
+        cfg.dir_rc_ch = pend_dir_cfg.dir_rc_ch;
+        cfg.dir_rc_thresh = pend_dir_cfg.dir_rc_thresh;
+        cfg.dir_max_m = pend_dir_cfg.dir_max_m;
+        cfg.dir_min_frac = pend_dir_cfg.dir_min_frac;
+        rc_ms = 0;                         /* the channel may have changed */
+        if (pend_dir_save) save_config();
     }
     if (pend_sysid) {
         pend_sysid = false;
@@ -913,18 +1155,22 @@ static void light_tick(uint32_t now)
     light_sense_poll();
     temp = light_sense_temp_c(&ok);
 
-    if (light_src == SRC_SHOW && (uint32_t)(now - show_last_ms) > SHOW_TIMEOUT_MS) {
+    if (base_src == SRC_SHOW && (uint32_t)(now - show_last_ms) > SHOW_TIMEOUT_MS) {
         light_cmd_t off = { .has_w = true, .fade_ms = 200 };
-        lm_command(&model, &off, now);
-        light_src = SRC_NONE;
+        set_base(&off, SRC_NONE, now);
     }
+    layers(now);
     lm_update(&model, now, dt, temp, ok);
 
     if (test_running) {
         uint32_t step = (now - test_start_ms) / TEST_STEP_MS;
         float d[LM_N] = {0};
         if (step < LM_N) d[step] = TEST_DUTY;
-        else { test_running = false; light_src = SRC_NONE; }
+        else {                            /* test over: back to the base colour */
+            test_running = false;
+            light_src = base_src;
+            lm_command(&model, &base_cmd, now);
+        }
         light_pwm_set(d);
     } else {
         light_pwm_set(model.duty);
@@ -947,6 +1193,14 @@ static void telemetry(uint32_t now)
     send_named_float("LEDTEMP", ok ? temp : NAN, now);
     send_named_float("LEDPWR", model.out_w, now);
     send_named_float("LEDDRT", model.derate, now);
+    {
+        uint8_t p[18] = {0};
+        int32_t mode = (int32_t)light_src;
+        memcpy(p, &now, 4);
+        memcpy(p + 4, &mode, 4);
+        strncpy((char *)p + 8, "LEDMODE", 10);
+        send_ours(MSG_NAMED_VALUE_INT, CRC_NAMED_VALUE_INT, p, sizeof(p), true, true, now);
+    }
 
     /* 0 normal, 1 derating, 2 cut off. Getting worse is reported at once
      * (1 at most every 30 s, since the NTC hovers around 60 C); getting
@@ -1007,6 +1261,12 @@ int main(void)
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
     light_cfg_load(&cfg, mac);
+    if (!(cfg.dir_max_m > 0)) {           /* settings from before direction mode */
+        cfg.dir_rc_ch = 0;
+        cfg.dir_rc_thresh = 1700;
+        cfg.dir_max_m = 100.0f;
+        cfg.dir_min_frac = 0.1f;
+    }
     light_ota_init();
     ota_boot_report();
     lm_init(&model, &cfg.cal);
@@ -1064,6 +1324,7 @@ int main(void)
         sysid_sync(now);
         telemetry(now);
         ota_service(now);
+        dir_streams(now);
         if (ota_note[0]) {
             /* Once, to the FC (its log) and the ground station: wait up to
              * 30 s for a ground station so the message reaches it too. */

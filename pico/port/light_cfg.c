@@ -18,7 +18,7 @@
 
 #define CFG_OFFSET  0x1FF000u
 #define CFG_MAGIC   0x4C424346u          /* "LBCF" */
-#define CFG_VERSION 2
+#define CFG_VERSION 3
 
 typedef struct {
     uint32_t    magic;

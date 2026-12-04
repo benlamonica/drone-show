@@ -244,6 +244,7 @@ if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
         ${RTK_ROOT}/pico/port/mav_route.c
         ${RTK_ROOT}/pico/port/mav_msginfo.c
         ${RTK_ROOT}/pico/port/light_model.c
+        ${RTK_ROOT}/pico/port/light_modes.c
         ${RTK_ROOT}/pico/port/light_pwm.c
         ${RTK_ROOT}/pico/port/light_cfg.c
         ${RTK_ROOT}/pico/port/light_ota.c

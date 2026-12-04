@@ -71,6 +71,15 @@ mavr_action_t mavr_parse_led_control(const uint8_t *f, light_cmd_t *cmd)
         cmd->has_w = true;
         return MAVR_LIGHT;
     }
+    if (pattern == LED_CONTROL_PATTERN_DEMO || pattern == LED_CONTROL_PATTERN_DIRECTION) {
+        cmd->kind = pattern == LED_CONTROL_PATTERN_DEMO ? LCMD_DEMO : LCMD_DIRECTION;
+        cmd->mode_on = mavr_u8(f, 5) != 0;
+        if (pattern == LED_CONTROL_PATTERN_DEMO) {
+            cmd->bright = mavr_u8(f, 6);
+            cmd->period_s = mavr_u8(f, 7);
+        }
+        return MAVR_LIGHT;
+    }
     if (pattern != LED_CONTROL_PATTERN_CUSTOM || n < 3) return MAVR_IGNORE;
     cmd->r = mavr_u8(f, 5);
     cmd->g = mavr_u8(f, 6);
@@ -119,4 +128,43 @@ mavr_action_t mavr_from_ground(const uint8_t *f, uint16_t len, uint8_t our_sysid
         return mavr_parse_led_control(f, cmd);
     }
     return MAVR_FORWARD;
+}
+
+/* --- telemetry for the light modes --------------------------------------- */
+static uint32_t pl_u32(const uint8_t *f, unsigned ofs)
+{
+    return (uint32_t)mavr_u8(f, ofs) | (uint32_t)mavr_u8(f, ofs + 1) << 8 |
+           (uint32_t)mavr_u8(f, ofs + 2) << 16 | (uint32_t)mavr_u8(f, ofs + 3) << 24;
+}
+static uint16_t pl_u16(const uint8_t *f, unsigned ofs)
+{
+    return (uint16_t)(mavr_u8(f, ofs) | mavr_u8(f, ofs + 1) << 8);
+}
+
+bool mavr_parse_global_position(const uint8_t *f, int32_t *lat, int32_t *lon, float *vn, float *ve)
+{
+    /* time_boot_ms 0, lat 4, lon 8, alt 12, relative_alt 16, vx 20, vy 22 (cm/s) */
+    if (mavr_msgid(f) != MAVLINK_MSG_GLOBAL_POSITION_INT) return false;
+    *lat = (int32_t)pl_u32(f, 4);
+    *lon = (int32_t)pl_u32(f, 8);
+    *vn = (int16_t)pl_u16(f, 20) / 100.0f;
+    *ve = (int16_t)pl_u16(f, 22) / 100.0f;
+    return true;
+}
+
+bool mavr_parse_home(const uint8_t *f, int32_t *lat, int32_t *lon)
+{
+    /* latitude 0, longitude 4 */
+    if (mavr_msgid(f) != MAVLINK_MSG_HOME_POSITION) return false;
+    *lat = (int32_t)pl_u32(f, 0);
+    *lon = (int32_t)pl_u32(f, 4);
+    return true;
+}
+
+uint16_t mavr_rc_channel(const uint8_t *f, int ch)
+{
+    /* time_boot_ms 0, chan1_raw 4 .. chan18_raw 38 */
+    if (mavr_msgid(f) != MAVLINK_MSG_RC_CHANNELS || ch < 1 || ch > 18) return 0;
+    uint16_t v = pl_u16(f, 4 + 2 * (ch - 1));
+    return v == 0xFFFF ? 0 : v;
 }
