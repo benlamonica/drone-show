@@ -3,7 +3,8 @@
 * no downward faces steeper than 45 deg in print orientation (web regions
   that print with 0 bottom layers are left out)
 * no overlaps between assembled parts
-* the worst-case battery slides out; the light board slides out of the open end
+* the worst-case battery slides out; the light board stops with J1/J4 under the
+  chamber floor slots, is held by the diffuser, and slides out the chamber end
 * every diffuser vent slot goes through its wall
 * hub: bay nut pockets inside the ring, one solid, USB windows open, arm
   clamp slits run the full length of the ears
@@ -80,18 +81,36 @@ print("battery sweep hits:", hits)
 if hits:
     fail("battery sweep")
 
-# ---- light board slides out of the open end with the diffuser off
+# ---- light board: loads from the bolt-chamber end (connector end last), stops
+# on the groove ramps near the open end, slides back out the chamber end with
+# the diffuser off; J1 / J4 sit under the chamber floor slots
+def board_at(u0):
+    return Rot(0, 0, f.BAY_ANGLE) * Pos(u0 + f.PCB_L / 2, 0, f.PCB_Z_BOT) * Box(
+        f.PCB_L, f.PCB_W, f.PCB_T, align=(Align.CENTER, Align.CENTER, Align.MIN))
+
+
 hits = []
 for slide in range(0, 81, 4):
-    u = f.BAY_LIP_U + f.RAIL_STOP + f.PCB_L / 2 + slide
-    b = Rot(0, 0, f.BAY_ANGLE) * Pos(u, 0, f.PCB_Z_BOT) * Box(
-        f.PCB_L, f.PCB_W, f.PCB_T, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    b = board_at(f.PCB_U0 - slide)
     for k in ("battery_bay", "hub", "arm", "motor_pod"):
         if any((b & o).volume > 1e-4 for o in asm[k]):
             hits.append((slide, k))
-print("board slide-out hits:", hits)
+print("board slide-out (chamber end) hits:", hits)
 if hits:
     fail("board slide-out")
+if (board_at(f.PCB_U0 + 0.5) & asm["battery_bay"][0]).volume < 0.05:
+    fail("board doesn't stop: pushed 0.5 mm past its place it touches nothing")
+gap = f.PCB_U0 - (f.BAY_UC - (f.DIFFUSER_L / 2 - f.DIFFUSER_WALL))
+print(f"board end to diffuser chamber-end wall: {gap:.2f} mm")
+if not 0 < gap < 1.5:
+    fail("diffuser end wall doesn't hold the board")
+bay_l = Rot(0, 0, -f.BAY_ANGLE) * asm["battery_bay"][0]
+zf = -f.HUB_Z - f.BAY_OUT_H + f.BAY_WALL / 2
+for name, du, vv in (("J1", f.PCB_J1_IN, 12.8), ("J4", f.PCB_J4_IN, 12.0)):
+    for sv in (-1, 1):
+        if bay_l.is_inside(Vector(f.PCB_U0 + du, sv * vv, zf)):
+            fail(f"{name} not under an open chamber floor slot (v {sv * vv})")
+print("J1/J4 under the chamber floor slots checked")
 
 # ---- diffuser slots go through
 d = Rot(0, 0, -f.BAY_ANGLE) * asm["light_diffuser"][0]
@@ -129,7 +148,16 @@ for a in (0, 90, 180, 270):
             for zs in (f.HUB_Z - 0.3, f.SOCK_Z + 1.0):
                 if hub.is_inside(Vector(xs * c, xs * s, zs)):
                     fail(f"pinch slit closed at arm {a}, x {xs:.1f}, z {zs:.1f}")
-print("hub USB windows and pinch slits checked")
+        # clamp bolt hole: its teardrop point stays inside the ears (no notch through the top)
+        # and the hole clears the arm pocket
+        xb = f.ARM_X0 + f.HUB_SOCKET_DEPTH / 2
+        for ys in (side * (f.PINCH_SLIT / 2 + 1.0),):
+            p_top = Vector(xb * c - ys * s, xb * s + ys * c, f.HUB_Z - 0.3)
+            if not hub.is_inside(p_top):
+                fail(f"clamp bolt hole breaks through the ear top at arm {a} side {side}")
+        if f.HUB_CLAMP_BOLT_Z - f.BOLT_D / 2 < f.POCKET_H / 2 + 0.5:
+            fail("hub clamp bolt hole too close to the arm")
+print("hub USB windows, pinch slits and clamp bolt holes checked")
 
 # ---- motor screws reachable up the leg (3 mm driver shank, straight).
 # Block/plate: true geometry. Leg (1-wall web region): as printed, i.e. a

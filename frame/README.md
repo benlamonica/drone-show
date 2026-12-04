@@ -156,16 +156,23 @@ arms, since it already handles the 0.05 mm slits.
 6. Battery bay (see the picture below):
    1. Drop four M3 nuts into the hex pockets on the four bosses inside the
       hub floor: two near the bay's open end, two near its lead end.
-   2. Route the ESC power lead down through the slot in the hub floor above
-      the bay's bolt chamber.
+   2. Route the ESC power lead down through the 12 mm slot in the hub floor
+      above the bay's bolt chamber. The light board's power and UART wires
+      come up the same slot (step 7).
    3. Hold the bay up against the hub floor. Put two M3 x 8 bolts up
       through the roof tab past the open end. They're outside the bay, so a
       driver goes straight up beside it.
    4. Put the other two M3 x 8 bolts up through the roof of the bolt chamber
       at the lead end. A driver reaches them from below through the two
       slots in the chamber floor.
-7. Light board and diffuser: slide the board into the rails from the open
-   end until it stops, push the diffuser up over the rails, and put in its two
+7. Light board and diffuser: solder the battery leads to J1 and plug the FC
+   UART cable into J4 first. Slide the board into the rails **from the bolt
+   chamber end** (the end with the wire slot), **connector end last**, until
+   its far end stops on the ramps in the grooves near the open end. J1 and
+   J4 then sit right under the chamber's floor slots: feed the wires
+   straight up through them, across the chamber, and up through the roof
+   notch and the hub-floor slot to the FC, beside the ESC power lead. Then
+   push the diffuser up over the rails, and put in its two
    M3 x 5 self-tapping screws (pan or button head), one through each end of
    the diffuser's side wall into the boss behind it.
 8. The top shell slips over the hub ring, and the GPS mast comes up through
@@ -199,8 +206,8 @@ confirm it doesn't touch an arm, pod (or its leg), the hub or the diffuser.
   the hub. The hooks are gone. The walls are 1.2 mm and the roof 2 mm; print
   with 4 walls and 0% infill.
 * Driver access from below: two slots in the chamber floor reach the
-  chamber bolts with just the diffuser off (the light board stops short of
-  the chamber). Four 7 mm holes in the bay floor, through the rail ledges
+  chamber bolts with the diffuser and light board off (the board's connector
+  end sits under the chamber). Four 7 mm holes in the bay floor, through the rail ledges
   too, reach the FC stack bolt heads with the battery, diffuser and light
   board out.
 * Changing the pack (`BATTERY_*` parameters) resizes the bay. The ground
@@ -222,18 +229,30 @@ without touching the board.
   (layer `KeepOut`), with the origin at the board centre, ready to import into
   KiCad.
 * **Keep-outs:** 2 mm along both long edges, because the rail ledges cover the
-  board edge above and below. Also 2 mm at the end that goes in first, against
-  the rail stops. The stops are level with the battery stop lip, so the board
-  fills the bay and the bolt chamber stays clear.
+  board edge above and below. Also 2 mm at the end that goes in first (the
+  end away from J1 and J4), which rides up the rail stops. The stops are
+  45 deg ramps in the grooves near the bay's open end; the board's corners
+  stop on them.
 * **Clearances:** 4 mm for top-side parts (connectors, driver) between the
   board and the bay floor, and 6 mm from the LEDs to the diffuser. Raise
   `DIFFUSER_GAP` for softer, more even light.
-* **Loading:** slide the board in from the bay's open end until it hits the
-  stops, then push the diffuser on and put in its two M3 x 5 self-tapping
-  screws. The diffuser's end wall keeps the board from sliding back out. Run
-  the LED wires up past the open end of the bay into the hub. To change the
-  board, take out the two screws, pull the diffuser down and slide the board
-  out of the open end.
+* **Loading:** slide the board in from the bay's bolt-chamber end, with the
+  connector end (J1 battery leads, J4 FC UART, at the board's +x end in the
+  KiCad layout) last, until its far end stops on the groove ramps near the
+  open end. It then runs from just inside the chamber (`PCB_U0`) to 9.5 mm
+  short of the open end, with J1 and J4 right under the chamber's floor
+  slots. Push the diffuser on and put in its two M3 x 5 self-tapping
+  screws; the diffuser's chamber-end wall sits 0.7 mm behind the board and
+  keeps it from sliding back out.
+* **Wires to the FC:** J1 and J4 sit under the bolt chamber, so the leads go
+  straight up through the chamber's two floor slots (about 7 to 14.5 mm
+  either side of the centre line), across the chamber, and up
+  through the 12 mm roof notch and hub-floor slot (`WIRE_SLOT_W`) beside the
+  ESC power lead. That slot comes up in the hub's corner above the bay's lead
+  end, the same corner the FC's USB port faces. Nothing crosses the battery's
+  path. To change the board, take out the two diffuser screws, pull the
+  diffuser down, unplug J4 at the FC (or the board) and slide the board out
+  of the bolt-chamber end.
 * **Diffuser screws:** one at each end, on opposite sides. Each goes sideways
   through the diffuser's side wall into a boss under the rail ledge with a
   2.5 mm pilot hole. The bosses sit below the board and outside its LED

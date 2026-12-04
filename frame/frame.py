@@ -157,6 +157,11 @@ BAY_TAB_W = 26.0
 BAY_BOLT_U = 8.0           # bolt distance past the open end
 BAY_BOLT_V = 8.0
 BAY_ACCESS_D = 7.0         # driver holes in the bay floor under the FC stack bolts
+# Wire path from the light board to the hub: the board goes in connector end
+# first, so its battery leads (J1) and FC UART (J4) come off its end under the
+# bolt chamber, go up through the chamber's floor slots, across the chamber and
+# up through the roof notch and hub-floor slot, alongside the ESC power lead.
+WIRE_SLOT_W = 12.0         # roof notch and hub-floor slot width (ESC lead + light board wires)
 BAY_BOSS_D = 8.5
 BAY_BOSS_H = 5.0           # floor + boss, nut pocket at the top
 STACK_HEAD_D = 6.5         # FC stack bolt heads sit in holes in the bay roof
@@ -191,7 +196,10 @@ PCB_CLR = 0.15             # board-to-groove clearance
 RAIL_T = 1.6               # rail wall
 RAIL_LEDGE = 2.0           # how far the ledges reach over the board edge (LED keep-out)
 RAIL_LIP_T = 1.2           # ledges above and below the board
-RAIL_STOP = 2.0            # board stop in each groove, level with the battery stop lip
+PCB_U0 = -44.5             # board's connector end (J1 / J4), along the bay from the hub centre:
+                           # just inside the bolt chamber, so J1 and J4 sit under its floor slots
+PCB_J1_IN = 3.5            # J1 battery leads, from the connector end (KiCad x = +33)
+PCB_J4_IN = 5.2            # J4 FC UART, from the connector end (KiCad x = +31.3)
 DIFFUSER_GAP = 6.0         # LED to diffuser distance; more = softer light
 DIFFUSER_WALL = 0.9        # 2 lines; normal print (vents rule out vase mode)
 DIFFUSER_FLOOR = 0.8       # 4 bottom layers
@@ -213,6 +221,9 @@ USB_CORNER = 225.0         # hub corner the FC's USB port faces (90 deg CCW from
 USB_WIN_X0 = 9.0           # USB windows start this far from the arm axis (clear of the socket)
 USB_WIN_Z0 = -8.0          # flat bottom; vertical sides to z = 0, then a 45 deg roof
 HUB_SOCKET_DEPTH = 15.0
+# hub clamp bolt height: its teardrop's 45 deg point stays 1 mm under the top of
+# the ears (it used to poke through the top), and the hole still clears the arm
+HUB_CLAMP_BOLT_Z = 16.0 - 1.0 - 3.3 / 2 * math.sqrt(2)
 POD_SOCKET_DEPTH = 15.0
 
 OUT_DIR = Path(__file__).parent / "out"
@@ -424,10 +435,10 @@ def hub() -> Part:
         # clamp slit from the pocket ridge up through the ears, the full length
         # of the ear block: it starts 1 mm inside the socket's inner end, so
         # the two ears are separate bars, not a U joined at that end
-        apex = ARM_H / 2 + CLAMP_FIT * SQ2 - 1
+        apex = ARM_H / 2 + CLAMP_FIT * SQ2 - 3
         s0, s1 = sx0 - 1.0, HALF_RING + 2.0
         hub_ -= r * Pos((s0 + s1) / 2, 0, (apex + zt) / 2 + 0.5) * Box(s1 - s0, PINCH_SLIT, zt - apex + 1)
-        hub_ -= r * y_hole(ARM_X0 + HUB_SOCKET_DEPTH / 2, (SOCK_Z + zt) / 2, 2 * EAR_Y + 2, +1)
+        hub_ -= r * y_hole(ARM_X0 + HUB_SOCKET_DEPTH / 2, HUB_CLAMP_BOLT_Z, 2 * EAR_Y + 2, +1)
         # diamond windows in the ring either side of the socket (wires, weight);
         # the two beside the USB corner are wide "house" windows for the plug
         for side in (-1, 1):
@@ -447,7 +458,7 @@ def hub() -> Part:
         hub_ -= Pos(bx, by, 0) * Cylinder(BOLT_D / 2, 2 * HUB_Z + 2)
         hub_ -= Pos(bx, by, zb + BAY_BOSS_H - NUT_T) * extrude(
             Rot(0, 0, BAY_ANGLE) * RegularPolygon(NUT_AF / math.sqrt(3), 6), NUT_T + 1)
-    hub_ -= Rot(0, 0, BAY_ANGLE) * Pos(BAY_U0 + 1.0, 0, zb) * Box(14.0, 8.0, 2 * HUB_FLOOR_T + 1)
+    hub_ -= Rot(0, 0, BAY_ANGLE) * Pos(BAY_U0 + 1.0, 0, zb) * Box(16.0, WIRE_SLOT_W, 2 * HUB_FLOOR_T + 1)
 
     # GPS mast: square tube from the floor up through the top shell, with a
     # 45 deg shoulder the shell top rests on and a narrower neck for the cap
@@ -620,11 +631,13 @@ def battery_bay() -> Part:
         prof += Pos(side * (yo + yl) / 2, g_top + RAIL_LIP_T / 2) * Rectangle(yo - yl, RAIL_LIP_T)
         prof += Pos(side * (yo + yl) / 2, g_bot - RAIL_LIP_T / 2) * Rectangle(yo - yl, RAIL_LIP_T)
         bay += extrude(Plane.YZ.offset(u0) * prof, BAY_LEN, dir=(1, 0, 0))
-        # board stop in the groove, level with the battery stop lip, so the
-        # board fills the bay and the bolt chamber stays clear. Its chamber
-        # side is a 45 deg ramp off the rail wall (down as printed).
+        # board stop in the groove, toward the open end: the board slides in
+        # from the bolt-chamber end, connector end last, and its far end runs
+        # up a 45 deg ramp on each side (also down as printed, so no support)
+        # until its corners stop. That leaves J1 and J4 under the chamber's
+        # floor slots; the diffuser's chamber-end wall keeps it there.
         vw, vi = yo - RAIL_T + 0.05, yl + 0.5   # wall to inside the ledge (LED keep-out) zone
-        us = BAY_LIP_U + RAIL_STOP          # the board's lead end stops here
+        us = PCB_U0 + PCB_L + (PCB_W / 2 - vi)  # ramp end: the board's corners stop on the ramp
         stop = Polygon((us - (vw - vi), vw), (us, vw), (us, vi), align=None)
         sk = stop if side > 0 else stop.mirror(Plane.XZ)
         bay += Pos(0, 0, g_bot) * extrude(sk, g_top - g_bot, dir=(0, 0, 1))
@@ -679,14 +692,15 @@ def battery_bay() -> Part:
         bay -= roof_hole(px, py, STACK_HEAD_D)
     for (bx, by) in bay_bolt_points():
         bay -= roof_hole(bx, by, BOLT_D)
-    lead = Polygon((u0 - 1, -4), (u0 + 5, -4), (u0 + 9, 0), (u0 + 5, 4), (u0 - 1, 4), align=None)
+    hw = WIRE_SLOT_W / 2
+    lead = Polygon((u0 - 1, -hw), (u0 + 5, -hw), (u0 + 5 + hw, 0), (u0 + 5, hw), (u0 - 1, hw), align=None)
     bay -= Rot(0, 0, BAY_ANGLE) * Pos(0, 0, z0 - BAY_TOP_T - 0.5) * extrude(lead, BAY_TOP_T + 1)
     return bay
 
 
 def light_pcb() -> Part:
     """Placeholder light board, in flight position (for renders and checks)."""
-    u = BAY_LIP_U + RAIL_STOP + PCB_L / 2
+    u = PCB_U0 + PCB_L / 2
     return Rot(0, 0, BAY_ANGLE) * Pos(u, 0, PCB_Z_BOT) * extrude(Rectangle(PCB_L, PCB_W), PCB_T)
 
 
