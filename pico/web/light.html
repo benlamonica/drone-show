@@ -72,6 +72,14 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;p
 <div class="bar"><input type="number" id="sid" min="1" max="250"><button class="p" onclick="saveId()">Save and apply</button><span id="sidmsg"></span></div>
 </div>
 
+<div class="card"><h2>Wi-Fi</h2><div class="grid" id="wfi"></div>
+<div class="k" style="margin-top:6px">Known networks, tried in this order, then the built-in one:</div><table id="wfl"></table>
+<div class="row"><span>Network</span><input id="wss" maxlength="32" style="width:100%"><span></span></div>
+<div class="row"><span>Password</span><input id="wpw" type="password" maxlength="63" style="width:100%"><span></span></div>
+<div class="bar"><button class="p" onclick="wifi('test')">Test &amp; switch</button><button onclick="wifi('add')">Save for later</button><button onclick="hotspot()">Start setup hotspot</button></div>
+<div class="k">Test &amp; switch: the board tries the network for up to 30 s and keeps it only if it joins; otherwise it comes back here. If it works, it will be on the other network (find it there as <span id="whost"></span>.local). Save for later: stored and tried whenever the current network is gone, e.g. at a venue. With no known network for 2 minutes the board starts the hotspot <b id="wap"></b> (password <b>lightsetup</b>, page at http://192.168.4.1/).</div>
+<div id="wmsg" class="k"></div></div>
+
 <div class="card"><h2>Firmware</h2><div class="grid" id="fwi"></div>
 <div class="k">Choose <b>light_bridge_ota.bin</b>. It is written to the other slot and only kept if it starts up and joins Wi-Fi; otherwise the board goes back to this version by itself after about 17 s. Refused while the FC is armed.</div>
 <div class="bar"><input type="file" id="fwf" accept=".bin"><button class="p" onclick="upload()">Update firmware</button>
@@ -127,6 +135,14 @@ function dirSave(){post('/api/direction',`rc=${$('drc').value}&thresh=${$('dth')
  .then(j=>alert(j.ok?'Saved':'Not saved: '+(j.error||'?')))}
 function dirWeb(){post('/api/direction','web='+(dirWebOn?0:1))}
 function sim(q){post('/api/dirsim',q)}
+function esc(t){return String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function wifi(a,ss){const n=ss||$('wss').value,p=ss?'':$('wpw').value;if(!n){alert('Enter the network name');return}
+ if(a=='remove'&&!confirm('Forget '+n+'?'))return;
+ post('/api/wifi','action='+a+'&ssid='+encodeURIComponent(n)+'&pass='+encodeURIComponent(p)).then(j=>{
+  $('wmsg').textContent=j.ok?(a=='test'?'Trying '+n+'... this page will stop updating if it switches.':'Done.'):'Not done: '+(j.error||'?');
+  if(j.ok&&a!='remove')$('wpw').value=''})}
+function hotspot(){if(!confirm('The board leaves this network and starts its setup hotspot. Continue?'))return;
+ post('/api/wifi','action=hotspot').then(j=>$('wmsg').textContent=j.ok?'Starting the hotspot: join it and open http://192.168.4.1/':'Not done: '+(j.error||'?'))}
 function cell(k,v,cls){return`<div><div class="k">${k}</div><div class="v ${cls||''}">${v}</div></div>`}
 function tick(){fetch('/api/state').then(r=>r.json()).then(s=>{
  document.title=$('title').textContent=s.hostname+' (drone '+s.sysid+(s.assigned?'':', not assigned')+')';
@@ -150,6 +166,11 @@ function tick(){fetch('/api/state').then(r=>r.json()).then(s=>{
   +cell('Home / position',(d.home?'home':'no home')+' / '+(d.pos?'GPS':'no GPS'),d.home&&d.pos?'':'warn')
   +cell('Distance',d.valid?d.dist_m.toFixed(1)+' m':'-')+cell('Radial speed',d.valid?d.radial.toFixed(2)+' m/s':'-')
   +cell('Showing',d.active?(d.valid?(d.sense>0?'red (away)':d.sense<0?'blue (towards)':'white (not moving yet)'):'purple (no data)'):'-');
+ const wf=s.wifi;$('wfi').innerHTML=cell('Mode',wf.mode,wf.mode=='connected'?'good':'warn')+cell('Network',esc(wf.ssid)||'-')+cell('Address',s.ip);
+ $('wap').textContent=wf.hotspot;$('whost').textContent=s.hostname;
+ $('wfl').innerHTML=wf.networks.map(n=>`<tr><td>${esc(n.ssid)}</td><td class="k">${n.has_pass?'password saved':'open'}</td><td><button onclick="wifi('remove','${esc(n.ssid).replace(/'/g,"\\'")}')">Forget</button></td></tr>`).join('')
+  +`<tr><td>${esc(wf.builtin)}</td><td class="k">built in</td><td></td></tr>`;
+ if(wf.msg)$('wmsg').textContent=wf.msg;
  const o=s.ota;$('fwi').innerHTML=cell('Running slot',o.slot)+cell('Version',o.version)+cell('Build',s.fw)
   +cell('State',o.trial?'trial: confirming...':o.state,o.trial?'warn':'')+cell('Last update',o.last||'-');
  if(o.state=='receiving')$('fwp').value=o.received*100/Math.max(1,o.total);

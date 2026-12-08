@@ -396,6 +396,55 @@ If `RC_CHANNELS` stops (link lost), the mode keeps the switch's last position.
 | 250 | on, brightness, period s | colour cycle (`[1, 80, 10]`, or `[0]` to stop) |
 | 251 | on | direction mode (`[1]` on, `[0]` off). The RC switch still turns it on independently |
 
+### Wi-Fi networks
+
+The network name and password given at build time
+(`-DRTKPICO_WIFI_SSID/PASSWORD`) are only the factory default. Each board keeps
+up to three more networks in its settings sector. Firmware updates don't
+touch them. It tries them in order, then the built-in one. Each try gets 20 s;
+after a full round it waits 5 s and starts again. A dropped connection is
+retried on the same network first.
+
+**Changing networks (web page "Wi-Fi" card, `POST /api/wifi`, or `tools/set_wifi.py`):**
+- **Test & switch** (`action=test`): the board tries the network for up to
+  30 s. If it joins, the network is stored first and the board stays on it
+  (reach it there as `lightNN.local`). If it doesn't (wrong password, not
+  found, timeout), the board goes back to the network it was on and the page
+  says why. A typo can't strand a board.
+- **Save for later** (`action=add`): stores a network without switching. The
+  board falls back to it whenever its current network is gone. Use this to
+  prepare the fleet for a venue before its access point is up, then just turn
+  off the old one.
+- **Forget** (`action=remove`): drops a stored network. The built-in one always
+  stays.
+
+Passwords are never sent back by the API or shown on the page. They do travel
+unencrypted over the network, as everything on the page does.
+
+```bash
+python3 pico/tools/set_wifi.py list --all
+python3 pico/tools/set_wifi.py add  --all venue-ap 'venue password'
+python3 pico/tools/set_wifi.py switch --host light12.local new-ap 'new password'
+```
+
+**Setup hotspot (recovery):** if no known network has been joined for 2
+minutes, the board starts its own access point, `<hostname>-setup` (for
+example `light12-setup`), password `lightsetup`. Join it from a phone or
+laptop and open `http://192.168.4.1/` to fix the networks. The same page and
+API are there.
+- Every 3 minutes the board leaves the hotspot to try the stations again, but
+  not while someone has used the page in the last 2 minutes.
+- It never starts while the FC is armed (or was in the last minute).
+- "Start setup hotspot" on the page (`action=hotspot`) starts it at once.
+- The status LED shows a long on with a short off while the hotspot is up.
+
+**Updates and networks:** a Wi-Fi update records which network it arrived on,
+and the trial firmware tries that one first. The trial must join it, or the
+setup hotspot if that is how the update came, within the boot ROM's 16.7 s
+trial window. That keeps the rollback check meaningful: the network was there
+seconds earlier, so failing to get back on it points at the new firmware.
+Network changes no longer need a firmware update at all.
+
 ### Firmware updates over Wi-Fi
 
 The flash is split by the RP2350 boot ROM's partition table

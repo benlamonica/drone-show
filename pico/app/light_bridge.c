@@ -44,6 +44,7 @@
 #include "lwip/pbuf.h"
 #if LWIP_MDNS_RESPONDER
 #include "lwip/apps/mdns.h"
+#include "mdns_light.h"
 #endif
 #include "cyw43.h"
 
@@ -55,11 +56,17 @@
 #include "http_srv.h"
 #include "light_ota.h"
 #include "light_modes.h"
+#include "wifi_mgr.h"
+#include "dhcp_srv.h"
 #include <stdlib.h>
 
+/* The built-in network: the factory default, always tried after the
+ * networks stored from the web page (see port/wifi_mgr.h). */
 #if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD)
 #error "Configure with -DRTKPICO_WIFI_SSID=... -DRTKPICO_WIFI_PASSWORD=..."
 #endif
+/* Setup hotspot, started when no known network can be joined for 2 minutes. */
+#define AP_PASSWORD      "lightsetup"
 #ifndef LIGHT_FW_VERSION
 #define LIGHT_FW_VERSION "dev"
 #endif
@@ -161,7 +168,7 @@ static bool to_fc_push_main(const uint8_t *d, uint16_t n)
 static light_cfg_t   cfg;
 static light_model_t model;
 static uint8_t       mac[6];
-static char          mac_str[18], hostname[24];
+static char          mac_str[18], hostname[24], alias_name[24];
 static mav_tx_t      tx;
 
 /* Also the LEDMODE value sent to the ground (NAMED_VALUE_INT). */
@@ -200,6 +207,10 @@ static volatile bool     pend_test, pend_cal, pend_cal_save, pend_sysid;
 static light_cal_t       pend_cal_val;
 static volatile uint8_t  pend_sysid_val;
 static volatile bool     pend_dir, pend_dir_save;
+typedef enum { WIFI_OP_NONE, WIFI_OP_ADD, WIFI_OP_TEST, WIFI_OP_REMOVE, WIFI_OP_HOTSPOT } wifi_op_t;
+static volatile wifi_op_t pend_wifi;
+static wifi_net_t        pend_wifi_net;
+static volatile uint32_t pend_wifi_ms;
 static light_cfg_t       pend_dir_cfg;
 static const char       *save_status = "";
 
@@ -232,10 +243,10 @@ typedef struct {
 static peer_t fleet[FLEET_MAX];
 
 /* Wi-Fi */
-typedef enum { WIFI_JOINING, WIFI_UP, WIFI_BACKOFF } wifi_state_t;
-static wifi_state_t wifi_state = WIFI_BACKOFF;
-static int      link_status;
-static uint32_t join_start_ms, retry_at_ms, backoff_ms = 1000;
+static wifi_mgr_t wm;
+static char     ap_ssid[33];
+static uint32_t page_ms;            /* last web request, keeps the hotspot up */
+static char     wifi_msg[96] = "";  /* result of the last network change     */
 static int32_t  rssi;
 static char     ip_str[16] = "-";
 
@@ -286,6 +297,12 @@ static void subnet_broadcast(ip_addr_t *a)
                            ~ip4_addr_get_u32(netif_ip4_netmask(netif_default)));
 }
 
+/* On a network or serving the setup hotspot (not mid-join or mid-test). */
+static bool net_ok(void)
+{
+    return wm.test != WM_TEST_RUNNING && (wm.state == WM_UP || wm.state == WM_AP);
+}
+
 static bool gcs_live(uint32_t now)
 {
     return have_gcs && (uint32_t)(now - gcs_rx_ms) < GCS_TIMEOUT_MS;
@@ -298,7 +315,7 @@ static void net_send_locked(const uint8_t *d, uint16_t n, bool heartbeat, uint32
 {
     ip_addr_t dst;
     u16_t port;
-    if (wifi_state != WIFI_UP || !pcb) return;
+    if (!net_ok() || !pcb) return;
     if (gcs_live(now)) { dst = gcs_ip; port = gcs_port; }
     else if (heartbeat) { subnet_broadcast(&dst); port = MAVLINK_UDP_PORT; }
     else return;
@@ -413,7 +430,7 @@ static void send_hello(void)
     h.fc_sysid = fc_seen ? fc_sysid : 0;
     strncpy(h.host, hostname, sizeof(h.host));
     cyw43_arch_lwip_begin();
-    if (wifi_state == WIFI_UP && hello_pcb) {
+    if (wm.state == WM_UP && hello_pcb) {
         struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, sizeof(h), PBUF_RAM);
         if (p) {
             pbuf_take(p, &h, sizeof(h));
@@ -692,48 +709,76 @@ static void sysid_sync(uint32_t now)
 }
 
 /* --- Wi-Fi ------------------------------------------------------------------- */
-static void wifi_backoff(uint32_t now)
+static int hw_join(const char *ssid, const char *pass)
 {
-    wifi_state = WIFI_BACKOFF;
-    retry_at_ms = now + backoff_ms;
-    backoff_ms = backoff_ms * 2 > 16000 ? 16000 : backoff_ms * 2;
+    cyw43_arch_lwip_begin();
+    int r = cyw43_arch_wifi_connect_async(ssid, pass[0] ? pass : NULL,
+                                          pass[0] ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN);
+    cyw43_arch_lwip_end();
+    return r;
 }
+static int hw_link(void)
+{
+    cyw43_arch_lwip_begin();
+    int l = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+    cyw43_arch_lwip_end();
+    return l;
+}
+static void hw_leave(void)
+{
+    cyw43_arch_lwip_begin();
+    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+    cyw43_arch_lwip_end();
+}
+static bool hw_ap_start(void)
+{
+    cyw43_arch_lwip_begin();
+    cyw43_arch_enable_ap_mode(ap_ssid, AP_PASSWORD, CYW43_AUTH_WPA2_AES_PSK);
+    bool ok = dhcp_srv_start(&cyw43_state.netif[CYW43_ITF_AP]);
+    netif_set_default(&cyw43_state.netif[CYW43_ITF_AP]);
+    cyw43_arch_lwip_end();
+    return ok;
+}
+static void hw_ap_stop(void)
+{
+    cyw43_arch_lwip_begin();
+    dhcp_srv_stop();
+    cyw43_arch_disable_ap_mode();
+    netif_set_default(&cyw43_state.netif[CYW43_ITF_STA]);
+    cyw43_arch_lwip_end();
+}
+static const wm_hooks_t HW_WIFI = { hw_join, hw_link, hw_leave, hw_ap_start, hw_ap_stop };
+
+static bool armed_recently(void);
+static void save_config(void);
 
 static void wifi_poll(uint32_t now)
 {
     static uint32_t polled;
-    if ((uint32_t)(now - polled) >= 250) {
-        polled = now;
-        cyw43_arch_lwip_begin();
-        link_status = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
-        cyw43_arch_lwip_end();
+    static wm_state_t shown = (wm_state_t)-1;
+    if ((uint32_t)(now - polled) < 250) return;
+    polled = now;
+    wm_poll(&wm, now, !armed_recently(), page_ms && (uint32_t)(now - page_ms) < WM_AP_IDLE_MS);
+
+    if (wm.test == WM_TEST_OK) {
+        /* the new network works: keep it as the first one */
+        cfg.wifi_n = (uint8_t)wm_list_add(cfg.wifi, cfg.wifi_n, &wm.test_net, true);
+        save_config();
+        wm_set_networks(&wm, cfg.wifi, cfg.wifi_n);
+        snprintf(wifi_msg, sizeof(wifi_msg), "switched to %s", wm.test_net.ssid);
+        wm.test = WM_TEST_NONE;
+    } else if (wm.test == WM_TEST_FAILED) {
+        snprintf(wifi_msg, sizeof(wifi_msg), "could not join %s (%s); stayed on the old network",
+                 wm.test_net.ssid, wm.test_msg);
+        wm.test = WM_TEST_NONE;
     }
-    switch (wifi_state) {
-    case WIFI_UP:
-        if (link_status != CYW43_LINK_UP) wifi_backoff(now);
-        break;
-    case WIFI_JOINING:
-        if (link_status == CYW43_LINK_UP) {
-            wifi_state = WIFI_UP;
-            backoff_ms = 1000;
-            cyw43_arch_lwip_begin();
-            ip4addr_ntoa_r(netif_ip4_addr(netif_default), ip_str, sizeof(ip_str));
-            cyw43_arch_lwip_end();
-        } else if (link_status < 0 || (uint32_t)(now - join_start_ms) > 20000) {
-            wifi_backoff(now);
-        }
-        break;
-    case WIFI_BACKOFF:
-        if ((int32_t)(now - retry_at_ms) >= 0) {
-            cyw43_arch_lwip_begin();
-            int r = cyw43_arch_wifi_connect_async(WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_AES_PSK);
-            cyw43_arch_lwip_end();
-            if (r) { wifi_backoff(now); break; }
-            wifi_state = WIFI_JOINING;
-            join_start_ms = now;
-            link_status = CYW43_LINK_DOWN;
-        }
-        break;
+    if (wm.state != shown) {
+        shown = wm.state;
+        cyw43_arch_lwip_begin();
+        if (wm.state == WM_UP) ip4addr_ntoa_r(netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]), ip_str, sizeof(ip_str));
+        else if (wm.state == WM_AP) snprintf(ip_str, sizeof(ip_str), "192.168.4.1");
+        else snprintf(ip_str, sizeof(ip_str), "-");
+        cyw43_arch_lwip_end();
     }
 }
 
@@ -741,6 +786,10 @@ static void make_hostname(void)
 {
     if (cfg.assigned) snprintf(hostname, sizeof(hostname), "light%u", cfg.sysid);
     else snprintf(hostname, sizeof(hostname), "light-%02x%02x%02x", mac[3], mac[4], mac[5]);
+    /* Once given an ID the board also keeps answering to its MAC-based name,
+     * so a bookmark made before the ID was set still works. */
+    if (cfg.assigned) snprintf(alias_name, sizeof(alias_name), "light-%02x%02x%02x", mac[3], mac[4], mac[5]);
+    else alias_name[0] = 0;
 }
 
 /* --- Wi-Fi update ----------------------------------------------------------------- */
@@ -809,6 +858,7 @@ static void ota_service(uint32_t now)
     if (o->state == OTA_RECEIVING && light_ota_poll(ota_consumed)) {
         o = light_ota_status();           /* the poll filled in the new version */
         cfg.ota_slot = (int8_t)o->target_slot;
+        cfg.ota_net = (int8_t)(wm.state == WM_AP ? -2 : wm.idx);   /* the trial tries this first */
         cfg.ota_version = o->new_version;
         save_config();
         snprintf(msg, sizeof(msg), "{\"ok\":true,\"slot\":\"%c\",\"version\":%lu,\"rebooting\":true}",
@@ -825,13 +875,19 @@ static void ota_service(uint32_t now)
     if (ota_reboot_at && (int32_t)(now - ota_reboot_at) >= 0) light_ota_reboot();
 
     /* A trial image proves itself: Wi-Fi joined and the loop running. */
-    if (o->buy_pending && !LIGHT_OTA_TEST_NO_BUY && wifi_state == WIFI_UP && now > OTA_HEALTHY_MS) {
+    /* Healthy = the loop runs and Wi-Fi joined a known network (or, if the
+     * update came over the setup hotspot, the hotspot is up again). The
+     * update arrived over that network seconds ago, so not getting back on it
+     * points at the new firmware and the trial is left to roll back. */
+    bool net_back = wm.state == WM_UP || (wm.state == WM_AP && cfg.ota_net == -2);
+    if (o->buy_pending && !LIGHT_OTA_TEST_NO_BUY && net_back && now > OTA_HEALTHY_MS) {
         if (light_ota_confirm()) {
             snprintf(ota_last, sizeof(ota_last), "updated to version %lu (slot %c)",
                      (unsigned long)o->running_version, 'A' + o->running_slot);
             snprintf(ota_note, sizeof(ota_note), "Light %u: firmware updated, slot %c",
                      cfg.sysid, 'A' + o->running_slot);
             cfg.ota_slot = -1;
+            cfg.ota_net = -1;
             save_config();
         }
     }
@@ -853,6 +909,7 @@ static void ota_boot_report(void)
     snprintf(ota_note, sizeof(ota_note), "Light %u: update rolled back to slot %c",
              cfg.sysid, 'A' + o->running_slot);
     cfg.ota_slot = -1;
+    cfg.ota_net = -1;
     save_config();
 }
 
@@ -861,6 +918,8 @@ extern const char light_page[];
 extern const unsigned light_page_len;
 
 #define J(...) do { if (n < max) n += snprintf(out + n, (size_t)(max - n), __VA_ARGS__); } while (0)
+
+static void json_str(char *out, size_t outsz, const char *in);
 
 static void api_state(char *out, int max)
 {
@@ -881,6 +940,24 @@ static void api_state(char *out, int max)
     J("\"sysid\":%u,\"assigned\":%s,\"sync\":\"%s\",\"save\":\"%s\",", cfg.sysid,
       cfg.assigned ? "true" : "false", sync_status, save_status);
     J("\"conflict\":\"%s\",", c ? c->host : "");
+    {
+        static const char *const WMS[] = { "joining", "connected", "waiting", "setup hotspot" };
+        char e[2 * WM_SSID_MAX + 8];
+        json_str(e, sizeof(e), wm.test == WM_TEST_RUNNING ? wm.test_net.ssid : wm.net[wm.idx].ssid);
+        J("\"wifi\":{\"mode\":\"%s\",\"testing\":%s,\"ssid\":\"%s\",", wm.test == WM_TEST_RUNNING ? "testing" : WMS[wm.state],
+          wm.test == WM_TEST_RUNNING ? "true" : "false", e);
+        json_str(e, sizeof(e), ap_ssid);
+        J("\"hotspot\":\"%s\",\"networks\":[", e);
+        for (int i = 0; i < cfg.wifi_n; i++) {
+            json_str(e, sizeof(e), cfg.wifi[i].ssid);
+            J("%s{\"ssid\":\"%s\",\"has_pass\":%s}", i ? "," : "", e, cfg.wifi[i].pass[0] ? "true" : "false");
+        }
+        json_str(e, sizeof(e), WIFI_SSID);
+        J("],\"builtin\":\"%s\",", e);
+        char m[2 * sizeof(wifi_msg)];
+        json_str(m, sizeof(m), wifi_msg);
+        J("\"msg\":\"%s\"},", m);
+    }
     {
         const ota_status_t *o = light_ota_status();
         static const char *const OS[] = { "idle", "receiving", "verifying", "done", "failed" };
@@ -945,10 +1022,36 @@ static bool fc_armed_now(void)
     return fc_seen && fc_armed && (uint32_t)(now_ms() - fc_hb_ms) < FC_TIMEOUT_MS;
 }
 
+/* A url-encoded text parameter. */
+static bool param_str(const char *params, const char *name, char *out, size_t outsz)
+{
+    size_t n = strlen(name);
+    for (const char *s = params; s && *s; s = strchr(s, '&') ? strchr(s, '&') + 1 : NULL) {
+        if (strncmp(s, name, n) || s[n] != '=') continue;
+        const char *v = s + n + 1, *e = strchr(v, '&');
+        return wm_urldecode(v, e ? (size_t)(e - v) : strlen(v), out, outsz);
+    }
+    return false;
+}
+
+/* SSIDs can hold anything: escape them for JSON. */
+static void json_str(char *out, size_t outsz, const char *in)
+{
+    size_t o = 0;
+    for (; *in && o + 7 < outsz; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c < 0x20) o += (size_t)snprintf(out + o, outsz - o, "\\u%04x", c);
+        else out[o++] = (char)c;
+    }
+    out[o] = 0;
+}
+
 static void on_http(const char *method, const char *path, const char *params,
                     http_resp_t *r, char *out, int max)
 {
     bool post = !strcmp(method, "POST");
+    page_ms = now_ms();
     if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
         r->ctype = "text/html; charset=utf-8";
         r->body = light_page;
@@ -1067,6 +1170,35 @@ static void on_http(const char *method, const char *path, const char *params,
             dir_sim_until = t + DIR_SIM_MS;
         }
         snprintf(out, (size_t)max, "{\"ok\":true}");
+    } else if (post && !strcmp(path, "/api/wifi")) {
+        /* action=add|test|remove, ssid, pass. Passwords are never sent back. */
+        char action[8] = "";
+        wifi_net_t n;
+        memset(&n, 0, sizeof(n));
+        param_str(params, "action", action, sizeof(action));
+        bool ok_ssid = param_str(params, "ssid", n.ssid, sizeof(n.ssid)) && n.ssid[0];
+        if (!param_str(params, "pass", n.pass, sizeof(n.pass))) n.pass[0] = 0;
+        wifi_op_t op = !strcmp(action, "add") ? WIFI_OP_ADD : !strcmp(action, "test") ? WIFI_OP_TEST :
+                       !strcmp(action, "remove") ? WIFI_OP_REMOVE : !strcmp(action, "hotspot") ? WIFI_OP_HOTSPOT :
+                       WIFI_OP_NONE;
+        if (op == WIFI_OP_HOTSPOT) ok_ssid = true;
+        size_t pl = strlen(n.pass);
+        if (op == WIFI_OP_NONE || !ok_ssid) {
+            r->status = 400;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"need action=add|test|remove|hotspot and ssid (1-32 chars)\"}");
+        } else if ((op == WIFI_OP_ADD || op == WIFI_OP_TEST) && pl && (pl < 8 || pl > 63)) {
+            r->status = 400;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"WPA2 passwords are 8-63 characters (empty for an open network)\"}");
+        } else if (fc_armed_now()) {
+            r->status = 409;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"FC is armed\"}");
+        } else {
+            pend_wifi_net = n;
+            pend_wifi_ms = now_ms();
+            pend_wifi = op;
+            snprintf(out, (size_t)max, "{\"ok\":true}");
+        }
+        memset(&n, 0, sizeof(n));
     } else if (post && !strcmp(path, "/api/test")) {
         pend_test = true;
         snprintf(out, (size_t)max, "{\"ok\":true}");
@@ -1126,6 +1258,32 @@ static void apply_pending(uint32_t now)
         rc_ms = 0;                         /* the channel may have changed */
         if (pend_dir_save) save_config();
     }
+    /* Leaving the network (test, hotspot) waits half a second, so the
+     * request's reply gets out first. */
+    if (pend_wifi != WIFI_OP_NONE &&
+        ((pend_wifi != WIFI_OP_TEST && pend_wifi != WIFI_OP_HOTSPOT) || (uint32_t)(now - pend_wifi_ms) >= 500)) {
+        wifi_op_t op = pend_wifi;
+        wifi_net_t n = pend_wifi_net;
+        pend_wifi = WIFI_OP_NONE;
+        if (op == WIFI_OP_ADD) {
+            cfg.wifi_n = (uint8_t)wm_list_add(cfg.wifi, cfg.wifi_n, &n, false);
+            save_config();
+            wm_set_networks(&wm, cfg.wifi, cfg.wifi_n);
+            snprintf(wifi_msg, sizeof(wifi_msg), "saved %s for later", n.ssid);
+        } else if (op == WIFI_OP_REMOVE) {
+            cfg.wifi_n = (uint8_t)wm_list_remove(cfg.wifi, cfg.wifi_n, n.ssid);
+            save_config();
+            wm_set_networks(&wm, cfg.wifi, cfg.wifi_n);
+            snprintf(wifi_msg, sizeof(wifi_msg), "removed %s", n.ssid);
+        } else if (op == WIFI_OP_HOTSPOT) {
+            const char *err = wm_hotspot(&wm, now);
+            snprintf(wifi_msg, sizeof(wifi_msg), err ? "no hotspot: %s" : "setup hotspot %s started", err ? err : ap_ssid);
+        } else {
+            const char *err = wm_test(&wm, &n, now);
+            if (err) snprintf(wifi_msg, sizeof(wifi_msg), "not switched: %s", err);
+            else snprintf(wifi_msg, sizeof(wifi_msg), "trying %s...", n.ssid);
+        }
+    }
     if (pend_sysid) {
         pend_sysid = false;
         cfg.sysid = pend_sysid_val;
@@ -1136,6 +1294,7 @@ static void apply_pending(uint32_t now)
         make_hostname();
 #if LWIP_MDNS_RESPONDER
         cyw43_arch_lwip_begin();
+        mdns_resp_set_alias(alias_name);
         mdns_resp_rename_netif(&cyw43_state.netif[CYW43_ITF_STA], hostname);
         cyw43_arch_lwip_end();
 #endif
@@ -1231,7 +1390,8 @@ static void status_led(uint32_t now, bool conflict)
     bool on;
     if (light_ota_status()->state == OTA_RECEIVING || light_ota_status()->state == OTA_VERIFYING)
         on = (now / 60) & 1;              /* firmware upload */
-    else if (wifi_state != WIFI_UP) on = (now / 500) & 1;
+    else if (wm.state == WM_AP) on = (now % 2000) < 1800;    /* setup hotspot: long on, short off */
+    else if (wm.state != WM_UP) on = (now / 500) & 1;
     else if (conflict) { uint32_t p = now % 1000; on = p < 100 || (p >= 200 && p < 300); }
     else on = !((uint32_t)(now - last_traffic_ms) < 200 && (now % 200) < 40);
     if ((int)on == shown) return;
@@ -1290,11 +1450,20 @@ int main(void)
     http_srv_set_stream("/api/ota", ota_begin, light_ota_data, light_ota_abort);
 #if LWIP_MDNS_RESPONDER
     mdns_resp_init();
+    mdns_resp_set_alias(alias_name);
     mdns_resp_add_netif(&cyw43_state.netif[CYW43_ITF_STA], hostname);
     mdns_resp_add_service(&cyw43_state.netif[CYW43_ITF_STA], hostname, "_http",
                           DNSSD_PROTO_TCP, HTTP_PORT, NULL, NULL);
 #endif
     cyw43_arch_lwip_end();
+
+    {
+        wifi_net_t builtin = { WIFI_SSID, WIFI_PASSWORD };
+        bool trial = cfg.ota_slot >= 0;   /* came up after a Wi-Fi update */
+        snprintf(ap_ssid, sizeof(ap_ssid), "%s-setup", hostname);
+        wm_init(&wm, &HW_WIFI, cfg.wifi, cfg.wifi_n, &builtin, trial ? cfg.ota_net : -1,
+                trial && cfg.ota_net == -2, now_ms());
+    }
 
 #if LIGHT_BOOT_TEST
     test_running = true;               /* short self-test: R, G, B, W at 5 % */
@@ -1340,13 +1509,13 @@ int main(void)
         cyw43_arch_lwip_end();
         status_led(now, conflict);
 
-        if (wifi_state == WIFI_UP && (uint32_t)(now - hello_at) >= HELLO_PERIOD_MS) {
+        if (wm.state == WM_UP && (uint32_t)(now - hello_at) >= HELLO_PERIOD_MS) {
             hello_at = now;
             send_hello();
         }
         if ((uint32_t)(now - rssi_at) >= 2000) {
             rssi_at = now;
-            if (wifi_state == WIFI_UP) {
+            if (wm.state == WM_UP) {
                 int32_t v;
                 cyw43_arch_lwip_begin();
                 if (cyw43_wifi_get_rssi(&cyw43_state, &v) == 0) rssi = v;
