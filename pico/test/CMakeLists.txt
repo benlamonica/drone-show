@@ -103,6 +103,14 @@ target_include_directories(test_light_bridge PRIVATE ${CMAKE_CURRENT_LIST_DIR} $
 target_link_libraries(test_light_bridge PRIVATE ${M_LIB})
 add_test(NAME test_light_bridge COMMAND test_light_bridge)
 
+# Colour cycle and direction mode.
+add_executable(test_light_modes ${CMAKE_CURRENT_LIST_DIR}/test_light_modes.c ${CMAKE_CURRENT_LIST_DIR}/test_util.c
+    ${RTK_ROOT}/pico/port/light_modes.c ${RTK_ROOT}/pico/port/mav_route.c ${RTK_ROOT}/pico/port/mav_msginfo.c
+    ${RTK_ROOT}/pico/port/mavlink_min.c)
+target_include_directories(test_light_modes PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${RTK_ROOT}/pico/port)
+target_link_libraries(test_light_modes PRIVATE ${M_LIB})
+add_test(NAME test_light_modes COMMAND test_light_modes)
+
 # Wi-Fi firmware update writer against a RAM flash.
 add_executable(test_ota ${CMAKE_CURRENT_LIST_DIR}/test_ota.c ${CMAKE_CURRENT_LIST_DIR}/test_util.c
     ${RTK_ROOT}/pico/port/ota_core.c)
