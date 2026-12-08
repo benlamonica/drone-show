@@ -44,6 +44,7 @@
 #include "lwip/pbuf.h"
 #if LWIP_MDNS_RESPONDER
 #include "lwip/apps/mdns.h"
+#include "mdns_light.h"
 #endif
 #include "cyw43.h"
 
@@ -167,7 +168,7 @@ static bool to_fc_push_main(const uint8_t *d, uint16_t n)
 static light_cfg_t   cfg;
 static light_model_t model;
 static uint8_t       mac[6];
-static char          mac_str[18], hostname[24];
+static char          mac_str[18], hostname[24], alias_name[24];
 static mav_tx_t      tx;
 
 /* Also the LEDMODE value sent to the ground (NAMED_VALUE_INT). */
@@ -785,6 +786,10 @@ static void make_hostname(void)
 {
     if (cfg.assigned) snprintf(hostname, sizeof(hostname), "light%u", cfg.sysid);
     else snprintf(hostname, sizeof(hostname), "light-%02x%02x%02x", mac[3], mac[4], mac[5]);
+    /* Once given an ID the board also keeps answering to its MAC-based name,
+     * so a bookmark made before the ID was set still works. */
+    if (cfg.assigned) snprintf(alias_name, sizeof(alias_name), "light-%02x%02x%02x", mac[3], mac[4], mac[5]);
+    else alias_name[0] = 0;
 }
 
 /* --- Wi-Fi update ----------------------------------------------------------------- */
@@ -1289,6 +1294,7 @@ static void apply_pending(uint32_t now)
         make_hostname();
 #if LWIP_MDNS_RESPONDER
         cyw43_arch_lwip_begin();
+        mdns_resp_set_alias(alias_name);
         mdns_resp_rename_netif(&cyw43_state.netif[CYW43_ITF_STA], hostname);
         cyw43_arch_lwip_end();
 #endif
@@ -1444,6 +1450,7 @@ int main(void)
     http_srv_set_stream("/api/ota", ota_begin, light_ota_data, light_ota_abort);
 #if LWIP_MDNS_RESPONDER
     mdns_resp_init();
+    mdns_resp_set_alias(alias_name);
     mdns_resp_add_netif(&cyw43_state.netif[CYW43_ITF_STA], hostname);
     mdns_resp_add_service(&cyw43_state.netif[CYW43_ITF_STA], hostname, "_http",
                           DNSSD_PROTO_TCP, HTTP_PORT, NULL, NULL);

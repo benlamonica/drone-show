@@ -253,12 +253,17 @@ if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
         ${RTK_ROOT}/pico/port/light_ota.c
         ${RTK_ROOT}/pico/port/ota_core.c
         ${RTK_ROOT}/pico/port/http_srv.c
+        # lwIP 2.2.1's mDNS responder, patched: NSEC answers and an alias name
+        ${RTK_ROOT}/pico/port/lwip_mdns/mdns.c
+        ${RTK_ROOT}/pico/port/lwip_mdns/mdns_out.c
+        ${RTK_ROOT}/pico/port/lwip_mdns/mdns_domain.c
         ${CMAKE_CURRENT_BINARY_DIR}/light_page.c
     )
-    target_include_directories(${name} PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port)
+    target_include_directories(${name} PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port
+        ${RTK_ROOT}/pico/port/lwip_mdns)
     target_link_libraries(${name} pico_stdlib hardware_uart hardware_irq hardware_pwm
         hardware_adc hardware_flash hardware_watchdog pico_flash pico_sha256
-        pico_cyw43_arch_lwip_threadsafe_background pico_lwip_mdns)
+        pico_cyw43_arch_lwip_threadsafe_background)
     target_compile_definitions(${name} PRIVATE
         LIGHT_BRIDGE_LWIP=1
         PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
