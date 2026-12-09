@@ -396,6 +396,28 @@ If `RC_CHANNELS` stops (link lost), the mode keeps the switch's last position.
 | 250 | on, brightness, period s | colour cycle (`[1, 80, 10]`, or `[0]` to stop) |
 | 251 | on | direction mode (`[1]` on, `[0]` off). The RC switch still turns it on independently |
 
+### Ambulance strobe (`tools/ambulance.py`)
+
+Makes the light flash like an ambulance: quick red and white strobes. It sends
+LED_CONTROL straight to the light controller over Wi-Fi and needs only the
+Mac's own `python3`.
+
+```bash
+python3 pico/tools/ambulance.py                           # light37.local, double strobe, 40 %
+python3 pico/tools/ambulance.py --pattern triple --brightness 0.7
+python3 pico/tools/ambulance.py --host 192.168.50.211 --pattern wigwag --duration 60
+```
+
+- **Patterns:**
+  - `double`: red-red, white-white.
+  - `triple`: three of each.
+  - `wigwag`: slow alternating red and white.
+- **White** uses the W channel.
+- **Stopping:** Ctrl-C (or `--duration`) turns the light off.
+- **Modes:** it switches off the colour cycle and direction modes first, because either would hide the colours.
+- **QGC:** close it first. The light controller sends telemetry to whichever computer last sent it a packet, so QGC and the script would keep taking the telemetry stream from each other. The flashing itself still works.
+- **Limits:** the board's power budget and thermal limits still apply at any `--brightness`.
+
 ### Wi-Fi networks
 
 The network name and password given at build time
