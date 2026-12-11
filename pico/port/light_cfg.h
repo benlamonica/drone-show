@@ -31,6 +31,10 @@ typedef struct {
     uint8_t     wifi_n;
     int8_t      ota_net;
     wifi_net_t  wifi[WM_MAX_NETS];
+    /* Wi-Fi link failsafe (config version 5): nonzero turns off the GCS
+     * heartbeat the board sends the FC while the link is good. Zero, as in
+     * older configs, means on. */
+    uint8_t     link_fs_off;
 } light_cfg_t;
 
 /* Load, or fill defaults (id derived from the MAC) if the sector is blank or
@@ -46,7 +50,7 @@ uint8_t light_cfg_default_sysid(const uint8_t mac[6]);
  * with the new fields zeroed, one from a newer version loads the fields this
  * version knows. */
 #define LIGHT_CFG_MAGIC   0x4C424346u          /* "LBCF" */
-#define LIGHT_CFG_VERSION 4
+#define LIGHT_CFG_VERSION 5
 bool   light_cfg_decode(const uint8_t *blob, size_t len, light_cfg_t *cfg, const uint8_t mac[6]);
 size_t light_cfg_encode(const light_cfg_t *cfg, uint8_t *out, size_t outsz);
 uint32_t light_cfg_crc32(const void *data, size_t n);

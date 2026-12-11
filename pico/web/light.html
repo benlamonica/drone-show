@@ -56,6 +56,14 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;p
 <button onclick="sim('nohome=1')">No home</button><button onclick="sim('off=1')">End preview</button></div>
 </div>
 
+<div class="card"><h2>Wi-Fi link failsafe</h2>
+<div class="k">While the Wi-Fi link is good (the router answers a ping, or the ground station is sending), this board sends the flight controller a ground-station heartbeat once a second. If the link drops, the heartbeats stop and the FC's GCS failsafe takes over after FS_GCS_TIMEOUT: RTL, or Land with no home. Needs FS_GCS_ENABLE set on the FC.</div>
+<div class="grid" id="lnk"></div>
+<div class="bar"><button id="lnkbtn" onclick="linkToggle()">Turn off</button>
+<button onclick="post('/api/link','sim=10')">Fake a loss, 10 s</button><button onclick="post('/api/link','sim=30')">Fake a loss, 30 s</button>
+<button onclick="post('/api/link','sim=0')">End fake loss</button></div>
+</div>
+
 <div class="card"><h2>Calibration</h2>
 <div class="k">Gains balance the four strings (white point). White mix is used for commands that carry no W (Skybrush RGB, LED_CONTROL with 3 bytes).</div>
 <div class="row"><span>Red</span><input type="range" id="cr" min="0" max="100"><span class="v" id="crv"></span></div>
@@ -135,6 +143,7 @@ function dirSave(){post('/api/direction',`rc=${$('drc').value}&thresh=${$('dth')
  .then(j=>alert(j.ok?'Saved':'Not saved: '+(j.error||'?')))}
 function dirWeb(){post('/api/direction','web='+(dirWebOn?0:1))}
 function sim(q){post('/api/dirsim',q)}
+let linkOn=1;function linkToggle(){if(linkOn&&!confirm('Turn off the Wi-Fi link failsafe heartbeat?'))return;post('/api/link','on='+(linkOn?0:1))}
 function esc(t){return String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function wifi(a,ss){const n=ss||$('wss').value,p=ss?'':$('wpw').value;if(!n){alert('Enter the network name');return}
  if(a=='remove'&&!confirm('Forget '+n+'?'))return;
@@ -166,6 +175,13 @@ function tick(){fetch('/api/state').then(r=>r.json()).then(s=>{
   +cell('Home / position',(d.home?'home':'no home')+' / '+(d.pos?'GPS':'no GPS'),d.home&&d.pos?'':'warn')
   +cell('Distance',d.valid?d.dist_m.toFixed(1)+' m':'-')+cell('Radial speed',d.valid?d.radial.toFixed(2)+' m/s':'-')
   +cell('Showing',d.active?(d.valid?(d.sense>0?'red (away)':d.sense<0?'blue (towards)':'white (not moving yet)'):'purple (no data)'):'-');
+ if(s.link){const L=s.link;linkOn=L.fs?1:0;$('lnkbtn').textContent=L.fs?'Turn off':'Turn on';
+  const age=v=>v<0?'never':v<1000?v+' ms':(v/1000).toFixed(1)+' s';
+  $('lnk').innerHTML=cell('Failsafe',L.fs?'on':'<b>off</b>',L.fs?'good':'warn')
+  +cell('Link',(L.good?'good':'<b>LOST</b>')+(L.sim_s?' (fake, '+L.sim_s+' s)':''),L.good?'good':'warn')
+  +cell('Heartbeat to FC',L.fs&&L.good&&s.fc.seen?'sending ('+L.hb+')':'stopped ('+L.hb+')',L.fs&&L.good&&s.fc.seen?'good':'warn')
+  +cell('Router ping',age(L.probe_age_ms)+' ago ('+L.replies+'/'+L.probes+')')+cell('Ground station',age(L.ground_age_ms)+' ago')
+  +cell('Router',L.gw||'-')+cell('GCS id',L.gcs_sysid+(L.gcs_sysid_known?'':' (default)'))}
  const wf=s.wifi;$('wfi').innerHTML=cell('Mode',wf.mode,wf.mode=='connected'?'good':'warn')+cell('Network',esc(wf.ssid)||'-')+cell('Address',s.ip);
  $('wap').textContent=wf.hotspot;$('whost').textContent=s.hostname;
  $('wfl').innerHTML=wf.networks.map(n=>`<tr><td>${esc(n.ssid)}</td><td class="k">${n.has_pass?'password saved':'open'}</td><td><button onclick="wifi('remove','${esc(n.ssid).replace(/'/g,"\\'")}')">Forget</button></td></tr>`).join('')
