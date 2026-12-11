@@ -211,6 +211,22 @@ static void test_cfg(void)
     CHECK(n > 0 && n < sizeof(blob), "encodes (%u bytes)", (unsigned)n);
     CHECK(light_cfg_decode(blob, sizeof(blob), &d, mac) && d.sysid == 12 && d.wifi_n == 1 &&
           !strcmp(d.wifi[0].ssid, "venue") && d.cal.budget_w == 6.5f && d.dir_rc_ch == 10, "round trip");
+    c.link_fs_off = 1;
+    n = light_cfg_encode(&c, blob, sizeof(blob));
+    CHECK(light_cfg_decode(blob, sizeof(blob), &d, mac) && d.link_fs_off == 1, "link failsafe off round trip");
+    {
+        /* A version-4 blob whose tail byte (padding back then) is set: the
+         * link failsafe must still load as on. */
+        uint8_t v4[1024];
+        uint16_t ver4 = 4, sz = (uint16_t)sizeof(light_cfg_t);
+        memcpy(v4, blob, n);
+        memcpy(v4 + 4, &ver4, 2);
+        memcpy(v4 + 6, &sz, 2);
+        CHECK(light_cfg_decode(v4, sizeof(v4), &d, mac) && d.link_fs_off == 0 && d.wifi_n == 1,
+              "version 4 loads with the link failsafe on");
+    }
+    c.link_fs_off = 0;
+    n = light_cfg_encode(&c, blob, sizeof(blob));
 
     /* A version-3 blob: everything before the Wi-Fi fields. */
     uint16_t v3size = (uint16_t)offsetof(light_cfg_t, wifi_n), ver = 3;
@@ -227,7 +243,7 @@ static void test_cfg(void)
 
     /* A blob from a newer firmware: bigger, loads what this one knows. */
     uint8_t big[1024];
-    uint16_t bsize = (uint16_t)(sizeof(light_cfg_t) + 16), ver5 = 5;
+    uint16_t bsize = (uint16_t)(sizeof(light_cfg_t) + 16), ver5 = 6;
     memset(big, 0xAB, sizeof(big));
     memcpy(big, blob, 4);
     memcpy(big + 4, &ver5, 2);

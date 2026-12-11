@@ -51,6 +51,7 @@ bool light_cfg_decode(const uint8_t *blob, size_t len, light_cfg_t *cfg, const u
     memcpy(cfg, blob + 8, size < sizeof(*cfg) ? size : sizeof(*cfg));
     if (version < 2) cfg->ota_slot = -1;
     if (version < 4) { cfg->ota_net = -1; cfg->wifi_n = 0; }
+    if (version < 5) cfg->link_fs_off = 0;     /* the bytes may be old padding */
     if (cfg->wifi_n > WM_MAX_NETS) cfg->wifi_n = 0;
     for (int i = 0; i < WM_MAX_NETS; i++) {           /* never trust lengths from flash */
         cfg->wifi[i].ssid[WM_SSID_MAX] = 0;

@@ -42,6 +42,9 @@
 #include "lwip/ip_addr.h"
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
+#include "lwip/raw.h"
+#include "lwip/icmp.h"
+#include "lwip/inet_chksum.h"
 #if LWIP_MDNS_RESPONDER
 #include "lwip/apps/mdns.h"
 #include "mdns_light.h"
@@ -93,6 +96,8 @@
 #define OUR_COMPID       25         /* MAV_COMP_ID_USER1                         */
 #define MAV_TYPE_ONBOARD_CONTROLLER 18
 #define MAV_AUTOPILOT_INVALID       8
+#define MAV_TYPE_GCS                6
+#define MAV_COMP_ID_UDP_BRIDGE    240
 #define MAV_STATE_ACTIVE            4
 #define MAV_MODE_FLAG_SAFETY_ARMED  128
 
@@ -110,6 +115,19 @@
 #define CRC_NAMED_VALUE_FLOAT 170
 #define CRC_STATUSTEXT         83
 #define MSG_RADIO_STATUS      109
+#define MSG_PARAM_REQUEST_READ 20
+#define CRC_PARAM_REQUEST_READ 214
+
+/* Wi-Fi link failsafe. While the link is good the board sends the FC a GCS
+ * heartbeat once a second; when it goes bad the heartbeats stop and the FC's
+ * own GCS failsafe (FS_GCS_ENABLE, after FS_GCS_TIMEOUT) does RTL, or Land
+ * without home. "Good": joined, and in the last LINK_OK_MS the gateway
+ * answered a ping or a datagram came from the ground station. */
+#define LINK_PROBE_MS    500
+#define LINK_OK_MS      1500
+#define LINK_HB_MS      1000
+#define LINK_PROBE_ID   0x4C46       /* "LF": our echo requests' id */
+#define LINK_SIM_MAX_S   120
 #define CRC_RADIO_STATUS      185
 #define MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN 246
 #define MAV_PARAM_TYPE_INT16    4
@@ -266,6 +284,20 @@ static volatile uint32_t net_rx_dgrams, net_rx_ignored, net_to_fc, net_to_fc_ful
 /* Link quality for RADIO_STATUS, updated in on_udp: ground datagrams and LED
  * commands this second, and the longest gap between ground datagrams. */
 static volatile uint32_t gnd_last_ms, gnd_gap_max_ms, gnd_dgrams_s, gnd_led_s;
+/* Link failsafe state (see LINK_*). probe_ok_ms is written in lwIP context. */
+static struct raw_pcb   *probe_pcb;
+static volatile uint32_t probe_ok_ms;
+static uint16_t          probe_seq;
+static uint32_t          probe_sent;
+static volatile uint32_t probe_replies;
+static bool              link_ok;
+static uint32_t          link_change_ms, link_hb_count, link_sim_until;
+static uint8_t           gcs_sysid = 255;       /* the FC's MAV_GCS_SYSID      */
+static bool              gcs_sysid_known;
+static uint32_t          gcs_sysid_req_ms, gcs_sysid_tries;
+static mav_tx_t          link_tx;
+static volatile int8_t   pend_link_on = -1;     /* web: 0/1 to set and save    */
+static volatile int32_t  pend_link_sim = -1;    /* web: fake loss, s (0 = end) */
 static uint32_t fc_frames, fc_to_net, fc_lights;
 static volatile uint32_t last_traffic_ms;
 
@@ -562,6 +594,103 @@ static void send_radio_status(uint32_t now)
     send_ours(MSG_RADIO_STATUS, CRC_RADIO_STATUS, p, sizeof(p), true, true, now);
 }
 
+/* --- Wi-Fi link failsafe -------------------------------------------------------- */
+/* lwIP context: our echo replies from the gateway mark the link alive. */
+static u8_t on_probe(void *arg, struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *addr)
+{
+    (void)arg; (void)pcb; (void)addr;
+    uint8_t b[68];
+    uint16_t n = pbuf_copy_partial(p, b, sizeof(b), 0);
+    if (n < 28) return 0;
+    uint16_t hl = (uint16_t)((b[0] & 0x0F) * 4);
+    if (hl < 20 || hl + 8 > n) return 0;
+    const uint8_t *e = b + hl;
+    if (e[0] != ICMP_ER || ((e[4] << 8) | e[5]) != LINK_PROBE_ID) return 0;   /* not ours */
+    probe_ok_ms = now_ms();
+    probe_replies++;
+    pbuf_free(p);
+    return 1;
+}
+
+/* Ping the gateway. Call with the lwIP lock held. */
+static void probe_send_locked(void)
+{
+    struct netif *nf = &cyw43_state.netif[CYW43_ITF_STA];
+    const ip4_addr_t *gw = netif_ip4_gw(nf);
+    if (!probe_pcb) {
+        probe_pcb = raw_new(IP_PROTO_ICMP);
+        if (!probe_pcb) return;
+        raw_recv(probe_pcb, on_probe, NULL);
+    }
+    if (!netif_is_up(nf) || ip4_addr_isany(gw)) return;
+    struct pbuf *p = pbuf_alloc(PBUF_IP, (u16_t)(sizeof(struct icmp_echo_hdr) + 8), PBUF_RAM);
+    if (!p) return;
+    struct icmp_echo_hdr *h = (struct icmp_echo_hdr *)p->payload;
+    ICMPH_TYPE_SET(h, ICMP_ECHO);
+    ICMPH_CODE_SET(h, 0);
+    h->id = lwip_htons(LINK_PROBE_ID);
+    h->seqno = lwip_htons(++probe_seq);
+    memset((uint8_t *)p->payload + sizeof(*h), 0x5A, 8);
+    h->chksum = 0;
+    h->chksum = inet_chksum(p->payload, p->len);
+    ip_addr_t dst;
+    ip_addr_copy_from_ip4(dst, *gw);
+    if (raw_sendto(probe_pcb, p, &dst) == ERR_OK) probe_sent++;
+    pbuf_free(p);
+}
+
+static bool link_sim_on(uint32_t now) { return (int32_t)(link_sim_until - now) > 0; }
+
+static bool link_good(uint32_t now)
+{
+    if (wm.state != WM_UP || link_sim_on(now)) return false;
+    uint32_t pk = probe_ok_ms, gd = gnd_last_ms;
+    return (pk && (uint32_t)(now - pk) < LINK_OK_MS) || (gd && (uint32_t)(now - gd) < LINK_OK_MS);
+}
+
+static void request_gcs_sysid(uint32_t now)
+{
+    uint8_t p[20] = {0};
+    int16_t idx = -1;
+    memcpy(p, &idx, 2);
+    p[2] = fc_sysid;
+    p[3] = 1;
+    /* ArduPilot 4.7+ calls it MAV_GCS_SYSID, older SYSID_MYGCS */
+    strncpy((char *)p + 4, (gcs_sysid_tries++ & 1) ? "SYSID_MYGCS" : "MAV_GCS_SYSID", 16);
+    send_ours(MSG_PARAM_REQUEST_READ, CRC_PARAM_REQUEST_READ, p, sizeof(p), false, true, now);
+}
+
+static void link_service(uint32_t now)
+{
+    static uint32_t probe_at, hb_at;
+    if (wm.state == WM_UP && (uint32_t)(now - probe_at) >= LINK_PROBE_MS) {
+        probe_at = now;
+        cyw43_arch_lwip_begin();
+        probe_send_locked();
+        cyw43_arch_lwip_end();
+    }
+    bool good = link_good(now);
+    if (good != link_ok) {
+        link_ok = good;
+        link_change_ms = now;
+        printf("[link] %s%s\n", good ? "good" : "LOST", link_sim_on(now) ? " (simulated)" : "");
+    }
+    bool fc_fresh = fc_seen && (uint32_t)(now - fc_hb_ms) < FC_TIMEOUT_MS;
+    if (fc_fresh && !gcs_sysid_known && (uint32_t)(now - gcs_sysid_req_ms) >= 3000) {
+        gcs_sysid_req_ms = now;
+        request_gcs_sysid(now);
+    }
+    if (!cfg.link_fs_off && good && fc_fresh && (uint32_t)(now - hb_at) >= LINK_HB_MS) {
+        uint8_t p[9], f[MAVLINK_MAX_FRAME];
+        hb_at = now;
+        uint16_t n = mav_build_heartbeat(p, MAV_TYPE_GCS, MAV_AUTOPILOT_INVALID, 0, 0, MAV_STATE_ACTIVE);
+        link_tx.sysid = gcs_sysid;
+        link_tx.compid = MAV_COMP_ID_UDP_BRIDGE;
+        uint16_t fl = mav_pack(&link_tx, f, MAVLINK_MSG_HEARTBEAT, MAVLINK_CRC_HEARTBEAT, p, n);
+        if (to_fc_push_main(f, fl)) link_hb_count++;
+    }
+}
+
 /* --- light layers ----------------------------------------------------------------- */
 static bool overlay_active(void) { return light_src == SRC_DEMO || light_src == SRC_DIRECTION; }
 
@@ -680,6 +809,11 @@ static void handle_fc_frame(const uint8_t *f, uint16_t len, uint32_t now)
         memcpy(fc_param_name, pl + 8, 16);
         fc_param_name[16] = 0;
         fc_param_ms = now;
+        if ((!strcmp(fc_param_name, "MAV_GCS_SYSID") || !strcmp(fc_param_name, "SYSID_MYGCS")) &&
+            fc_param_val >= 1.0f && fc_param_val <= 255.0f) {
+            gcs_sysid = (uint8_t)fc_param_val;
+            gcs_sysid_known = true;
+        }
     } else if (id == MAVLINK_MSG_GLOBAL_POSITION_INT) {
         if (mavr_parse_global_position(f, &dir_in.lat, &dir_in.lon, &dir_in.vn, &dir_in.ve)) {
             dir_in.pos_ok = dir_in.lat != 0 || dir_in.lon != 0;     /* 0,0 = no fix */
@@ -1035,6 +1169,19 @@ static void api_state(char *out, int max)
           in->pos_ok ? "true" : "false", (unsigned long)(in->pos_ms ? tt - in->pos_ms : 0),
           dir_st.valid ? "true" : "false", (double)dir_st.dist_m, (double)dir_st.radial, (int)dir_st.sense);
     }
+    {
+        uint32_t tt = t, pk = probe_ok_ms, gd = gnd_last_ms;
+        char gw[16] = "";
+        ip4addr_ntoa_r(netif_ip4_gw(&cyw43_state.netif[CYW43_ITF_STA]), gw, sizeof(gw));
+        J("\"link\":{\"fs\":%s,\"good\":%s,\"sim_s\":%ld,\"since_ms\":%lu,\"probe_age_ms\":%ld,"
+          "\"ground_age_ms\":%ld,\"gw\":\"%s\",\"probes\":%lu,\"replies\":%lu,\"hb\":%lu,"
+          "\"gcs_sysid\":%u,\"gcs_sysid_known\":%s},",
+          cfg.link_fs_off ? "false" : "true", link_ok ? "true" : "false",
+          link_sim_on(tt) ? (long)((link_sim_until - tt + 999) / 1000) : 0L,
+          (unsigned long)(tt - link_change_ms), pk ? (long)(tt - pk) : -1L, gd ? (long)(tt - gd) : -1L, gw,
+          (unsigned long)probe_sent, (unsigned long)probe_replies, (unsigned long)link_hb_count,
+          gcs_sysid, gcs_sysid_known ? "true" : "false");
+    }
     J("\"source\":\"%s\",\"temp_c\":%.2f,\"ntc_ok\":%s,\"vbat\":%.2f,", SRC_NAME[light_src],
       (double)temp, ntc_ok ? "true" : "false", (double)light_sense_vbat());
     J("\"derate\":%.3f,\"cap\":%.3f,\"req_w\":%.3f,\"out_w\":%.3f,\"avg_w\":%.3f,",
@@ -1248,6 +1395,22 @@ static void on_http(const char *method, const char *path, const char *params,
             snprintf(out, (size_t)max, "{\"ok\":true}");
         }
         memset(&n, 0, sizeof(n));
+    } else if (post && !strcmp(path, "/api/link")) {
+        /* on=0|1: Wi-Fi link failsafe heartbeat, saved; sim=N: pretend the
+         * link is lost for N seconds (0 ends it). */
+        long on, sim;
+        bool has_on = http_param_int(params, "on", &on), has_sim = http_param_int(params, "sim", &sim);
+        if (!has_on && !has_sim) {
+            r->status = 400;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"need on=0|1 or sim=seconds\"}");
+        } else if (has_on && fc_armed_now()) {
+            r->status = 409;
+            snprintf(out, (size_t)max, "{\"ok\":false,\"error\":\"FC is armed\"}");
+        } else {
+            if (has_on) pend_link_on = on != 0;
+            if (has_sim) pend_link_sim = (int32_t)(sim < 0 ? 0 : sim > LINK_SIM_MAX_S ? LINK_SIM_MAX_S : sim);
+            snprintf(out, (size_t)max, "{\"ok\":true}");
+        }
     } else if (post && !strcmp(path, "/api/test")) {
         pend_test = true;
         snprintf(out, (size_t)max, "{\"ok\":true}");
@@ -1285,6 +1448,15 @@ static void apply_pending(uint32_t now)
             if (light_src == SRC_TEST) light_src = SRC_NONE;
             set_base(&c, src, now);
         }
+    }
+    if (pend_link_on >= 0) {
+        cfg.link_fs_off = pend_link_on ? 0 : 1;
+        pend_link_on = -1;
+        save_config();
+    }
+    if (pend_link_sim >= 0) {
+        link_sim_until = pend_link_sim ? now + (uint32_t)pend_link_sim * 1000u : now;
+        pend_link_sim = -1;
     }
     if (pend_test) {
         pend_test = false;
@@ -1543,6 +1715,7 @@ int main(void)
         telemetry(now);
         ota_service(now);
         dir_streams(now);
+        link_service(now);
         if (ota_note[0]) {
             /* Once, to the FC (its log) and the ground station: wait up to
              * 30 s for a ground station so the message reaches it too. */
