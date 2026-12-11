@@ -310,6 +310,49 @@ bit (bit 3, value 8). QGC shows the signal strength in its link indicator.
 
 On the bench, with a 20 Hz sender, `Fixed` reads 54 to 63 ms.
 
+### Wi-Fi link failsafe
+
+The light controller watches its own Wi-Fi link. While the link is good it
+sends the FC a ground-station `HEARTBEAT` once a second:
+- sysid: the FC's `MAV_GCS_SYSID` (read from the FC; 255 until then);
+- compid 240;
+- type `MAV_TYPE_GCS`.
+
+When the link goes bad, the heartbeats stop. ArduPilot's GCS failsafe then
+acts after `FS_GCS_TIMEOUT` seconds, which is the grace period: if the link
+comes back in time, nothing happens. With `FS_GCS_ENABLE 1` the action is
+RTL, and when RTL can't engage (no home or no position) it lands instead
+(`set_mode_RTL_or_land_with_pause`). A light controller that crashes or
+loses power stops the heartbeats too, so that also fails safe.
+
+**When the link counts as good:** the board is joined to Wi-Fi, and in the
+last 1.5 s either:
+- the router answered one of its pings (ICMP echo to the gateway every 0.5 s), or
+- a datagram arrived from the ground station.
+
+Heartbeats only go out while the FC is being heard.
+
+**Other ground stations:** heartbeats from QGC or a show controller still pass
+through unchanged, with their own compid. Any of them keeps the failsafe from
+firing. So when a ground station sends directly to the FC by another route
+(USB, ELRS), the failsafe covers that path as well as Wi-Fi.
+
+**FC parameters:**
+- `FS_GCS_ENABLE 1` (RTL, or Land with no home);
+- `FS_GCS_TIMEOUT` (grace, in seconds);
+- `FS_OPTIONS`: bit 4 (16) keeps flying in Stabilize, AltHold and other
+  pilot-controlled modes. Clear it to fail safe in every mode.
+
+The FC only starts watching once it has heard a ground station, and only acts
+while armed.
+
+**Web page** ("Wi-Fi link failsafe" card):
+- shows the link state, router ping and ground station ages, and heartbeats sent;
+- turns the feature off or on (saved; refused while armed);
+- fakes a link loss for 10 or 30 s, for testing.
+
+The same is available as `POST /api/link`: `on=0|1`, or `sim=<seconds>` (0 ends a fake loss).
+
 ### Web page
 
 `http://<board>/` (or `http://lightNN.local/` on systems with mDNS) shows:
