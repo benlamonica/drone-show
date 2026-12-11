@@ -288,6 +288,28 @@ Analyze Tools > MAVLink Inspector, pick the vehicle and component 25, and
 expand `NAMED_VALUE_FLOAT`. Tick a field to plot it. The warnings appear in
 QGroundControl's message list.
 
+### Wi-Fi link in the flight log (`RAD`)
+
+Once a second the light controller sends MAVLink `RADIO_STATUS` to the FC and
+to the ground station. ArduPilot logs it as `RAD` when `LOG_BITMASK` has the PM
+bit (bit 3, value 8). QGC shows the signal strength in its link indicator.
+
+| `RAD` field | Meaning |
+|---|---|
+| `RSSI`, `RemRSSI` | Wi-Fi signal strength in SiK radio units: dBm = RSSI / 1.9 - 127 (141 = -53 dBm). 255 = not joined. |
+| `TxBuf` | Free space in the FC-to-Wi-Fi buffer, in %. ArduPilot slows its telemetry below 50, so this is real flow control. Normally 100. |
+| `Noise` | LED commands received from the ground in the last second. |
+| `RemNoise` | Datagrams received from the ground in the last second. |
+| `RxErrors` | Packets dropped so far, both directions (wraps at 65535). |
+| `Fixed` | Longest gap between datagrams from the ground in the last second, in ms. 65535 = nothing from the ground for that long. |
+
+`Fixed` is the one to check when lights stutter.
+
+- If a stutter lines up with a large `Fixed`, the packets arrived late over Wi-Fi: the network, or the computer sending them.
+- If `Fixed` stays at the sender's normal spacing, the delay is elsewhere.
+
+On the bench, with a 20 Hz sender, `Fixed` reads 54 to 63 ms.
+
 ### Web page
 
 `http://<board>/` (or `http://lightNN.local/` on systems with mDNS) shows:
