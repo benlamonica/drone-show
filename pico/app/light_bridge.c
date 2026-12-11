@@ -109,6 +109,8 @@
 #define CRC_COMMAND_LONG      152
 #define CRC_NAMED_VALUE_FLOAT 170
 #define CRC_STATUSTEXT         83
+#define MSG_RADIO_STATUS      109
+#define CRC_RADIO_STATUS      185
 #define MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN 246
 #define MAV_PARAM_TYPE_INT16    4
 
@@ -261,6 +263,9 @@ static const char *const SYSID_PARAMS[] = { "MAV_SYSID", "SYSID_THISMAV" };
 /* counters */
 static volatile uint32_t fc_rx_bytes, fc_rx_dropped;
 static volatile uint32_t net_rx_dgrams, net_rx_ignored, net_to_fc, net_to_fc_full, net_dropped_other;
+/* Link quality for RADIO_STATUS, updated in on_udp: ground datagrams and LED
+ * commands this second, and the longest gap between ground datagrams. */
+static volatile uint32_t gnd_last_ms, gnd_gap_max_ms, gnd_dgrams_s, gnd_led_s;
 static uint32_t fc_frames, fc_to_net, fc_lights;
 static volatile uint32_t last_traffic_ms;
 
@@ -350,6 +355,11 @@ static void on_udp(void *arg, struct udp_pcb *pcb_, struct pbuf *p, const ip_add
     bool any = false;
     pbuf_free(p);
 
+    uint32_t t = now_ms();
+    if (gnd_last_ms && (uint32_t)(t - gnd_last_ms) > gnd_gap_max_ms) gnd_gap_max_ms = t - gnd_last_ms;
+    gnd_last_ms = t;
+    gnd_dgrams_s++;
+
     while (off < len) {
         uint16_t fl = mavr_frame_len(dgram + off, (uint16_t)(len - off));
         if (!fl) { off++; continue; }
@@ -365,6 +375,7 @@ static void on_udp(void *arg, struct udp_pcb *pcb_, struct pbuf *p, const ip_add
             pend_cmd = cmd;
             pend_src = SRC_GCS;
             pend_seq++;
+            gnd_led_s++;
             break;
         case MAVR_DROP:   net_dropped_other++; break;
         case MAVR_IGNORE: break;
@@ -511,6 +522,44 @@ static void send_reboot(uint32_t now)
     p[30] = fc_sysid;
     p[31] = 1;
     send_ours(MSG_COMMAND_LONG, CRC_COMMAND_LONG, p, sizeof(p), false, true, now);
+}
+
+/* Once a second, RADIO_STATUS to the FC, which logs it as RAD (with the PM
+ * bit in LOG_BITMASK), and to the ground station, which shows the signal.
+ * Fields, as they show in the log:
+ *   RSSI, RemRSSI  Wi-Fi signal in SiK radio units, dBm = RSSI / 1.9 - 127
+ *                  (141 = -53 dBm), so QGC shows the right dBm; 255 = not joined
+ *   TxBuf          free space in the FC->Wi-Fi buffer, %. ArduPilot slows its
+ *                  telemetry below 50, so this is real flow control
+ *   Noise          LED commands received from the ground in the last second
+ *   RemNoise       datagrams received from the ground in the last second
+ *   RxErrors       packets dropped so far, both directions (wraps at 65535)
+ *   Fixed          longest gap between ground datagrams in the last second, ms
+ *                  (65535: nothing from the ground for that long) */
+static void send_radio_status(uint32_t now)
+{
+    uint32_t gap, dg, led, drops;
+    cyw43_arch_lwip_begin();
+    gap = gnd_gap_max_ms;
+    if (gnd_last_ms && (uint32_t)(now - gnd_last_ms) > gap) gap = now - gnd_last_ms;
+    if (!gnd_last_ms) gap = 65535;
+    dg = gnd_dgrams_s; led = gnd_led_s;
+    gnd_gap_max_ms = gnd_dgrams_s = gnd_led_s = 0;
+    drops = net_to_fc_full + fc_rx_dropped;
+    cyw43_arch_lwip_end();
+
+    int32_t r = (rssi + 127) * 19 / 10;
+    uint8_t sig = wm.state != WM_UP ? 255 : (uint8_t)(r < 0 ? 0 : r > 254 ? 254 : r);
+    uint8_t p[9];
+    uint16_t e = (uint16_t)drops, fx = (uint16_t)(gap > 65535 ? 65535 : gap);
+    memcpy(p, &e, 2);
+    memcpy(p + 2, &fx, 2);
+    p[4] = sig;
+    p[5] = sig;
+    p[6] = (uint8_t)(100u * ring_free(&from_fc) / (RING_SIZE - 1));
+    p[7] = (uint8_t)(led > 254 ? 254 : led);
+    p[8] = (uint8_t)(dg > 254 ? 254 : dg);
+    send_ours(MSG_RADIO_STATUS, CRC_RADIO_STATUS, p, sizeof(p), true, true, now);
 }
 
 /* --- light layers ----------------------------------------------------------------- */
@@ -1471,7 +1520,7 @@ int main(void)
     light_src = SRC_TEST;
 #endif
 
-    uint32_t hello_at = 0, rssi_at = 0, print_at = 0;
+    uint32_t hello_at = 0, rssi_at = 0, print_at = 0, radio_at = 0;
     mav_parser_t parser;
     mav_parser_reset(&parser);
 
@@ -1513,7 +1562,7 @@ int main(void)
             hello_at = now;
             send_hello();
         }
-        if ((uint32_t)(now - rssi_at) >= 2000) {
+        if ((uint32_t)(now - rssi_at) >= 1000) {
             rssi_at = now;
             if (wm.state == WM_UP) {
                 int32_t v;
@@ -1521,6 +1570,10 @@ int main(void)
                 if (cyw43_wifi_get_rssi(&cyw43_state, &v) == 0) rssi = v;
                 cyw43_arch_lwip_end();
             }
+        }
+        if (fc_seen && (uint32_t)(now - radio_at) >= 1000) {
+            radio_at = now;
+            send_radio_status(now);
         }
         if ((uint32_t)(now - print_at) >= 3000) {
             print_at = now;
