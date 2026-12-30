@@ -20,13 +20,8 @@
 #include "pico/stdlib.h"
 #include "pico/cyw43_arch.h"
 #include "ntrip_client.h"
+#include "site_config.h"   /* Wi-Fi and caster settings */
 
-#ifndef WIFI_SSID
-#define WIFI_SSID       "drone-show"
-#endif
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD   "olympia-ratty-realises"
-#endif
 #ifndef NTRIP_HOST
 #define NTRIP_HOST      "192.168.50.89"
 #endif
@@ -37,10 +32,10 @@
 #define NTRIP_MOUNT     "BASE1"
 #endif
 #ifndef NTRIP_USER
-#define NTRIP_USER      "rover"
+#define NTRIP_USER      ""
 #endif
 #ifndef NTRIP_PASSWORD
-#define NTRIP_PASSWORD  "changeme"
+#define NTRIP_PASSWORD  ""
 #endif
 
 /* --- RTCM3 framing ---------------------------------------------------------

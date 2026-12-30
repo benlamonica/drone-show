@@ -53,6 +53,10 @@ function(rtkpico_host_config SUFFIX)
       ${RTK_ROOT}/pico/port/rtk_engine.c
       ${RTK_ROOT}/pico/port/mavlink_min.c
       ${RTK_ROOT}/pico/port/mav_bridge.c
+      ${RTK_ROOT}/pico/port/nav_report.c
+      ${RTK_ROOT}/pico/port/nmea_out.c
+      ${RTK_ROOT}/pico/port/fc_link.c
+      ${RTK_ROOT}/pico/port/fc_model.c
       ${RTK_ROOT}/pico/port/show_led.c
       ${RTK_ROOT}/pico/port/ubx_cfg.c
       ${RTK_ROOT}/pico/port/lockloss.c
@@ -82,7 +86,7 @@ function(rtkpico_host_config SUFFIX)
   target_include_directories(${SIM} PUBLIC ${RTK_ROOT}/pico/sim)
   target_link_libraries(${SIM} PUBLIC ${LIB})
 
-  foreach(t test_ubx test_rtk test_mavlink test_led test_ubxcfg test_lockloss)
+  foreach(t test_ubx test_rtk test_mavlink test_led test_ubxcfg test_lockloss test_fclink)
     add_executable(${t}${SUFFIX} ${CMAKE_CURRENT_LIST_DIR}/${t}.c
                                  ${CMAKE_CURRENT_LIST_DIR}/test_util.c)
     target_include_directories(${t}${SUFFIX} PRIVATE ${CMAKE_CURRENT_LIST_DIR})
@@ -143,6 +147,10 @@ rtkpico_host_config(_glo RTKPICO_NO_GAL RTKPICO_ENABLE_GLO)
 # reproduces the board. See "Replaying a field capture" in pico/README.md.
 add_executable(replay ${CMAKE_CURRENT_LIST_DIR}/replay.c)
 target_link_libraries(replay PRIVATE rtkpico_glo)
+
+# The RTK board's side of tools/sitl_fclink.py, which needs ArduPilot SITL.
+add_executable(fclink_sitl ${CMAKE_CURRENT_LIST_DIR}/fclink_sitl.c)
+target_link_libraries(fclink_sitl PRIVATE rtksim_glo)
 
 add_executable(bench_host ${CMAKE_CURRENT_LIST_DIR}/bench_host.c)
 target_include_directories(bench_host PRIVATE ${CMAKE_CURRENT_LIST_DIR})

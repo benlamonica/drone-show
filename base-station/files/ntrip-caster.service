@@ -1,0 +1,24 @@
+[Unit]
+Description=RTK base station: NTRIP caster (str2str)
+# Stop when the receiver drops off USB and start again when it comes back.
+# Otherwise str2str keeps the dead port open and serves nothing.
+BindsTo=dev-gnssbase.device
+After=dev-gnssbase.device network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=caster
+SupplementaryGroups=dialout
+EnvironmentFile=/etc/drone-show/caster.env
+ExecStartPre=/usr/bin/python3 -u /opt/drone-show/configure_base.py
+ExecStart=/opt/drone-show/run-caster.sh
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=dev-gnssbase.device

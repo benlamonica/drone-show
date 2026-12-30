@@ -5,7 +5,9 @@
 #   cmake --build build/pico -j8
 #
 # Produces:
-#   drone-show-controller.uf2      - the flight-controller GPS firmware
+#   rtk_gps.uf2      - the RTK GPS firmware: no radio, corrections by serial
+#   fc_standin.uf2   - bench stand-in for the flight controller (Wi-Fi)
+#   drone-show-controller.uf2 - earlier all-in-one: RTK, Wi-Fi and lights
 #   bench_target.uf2 - on-target performance benchmark
 #   test_target.uf2  - the host test-suite, run on the RP2350
 #-------------------------------------------------------------------------------
@@ -20,6 +22,7 @@ set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
 
 set(RTK_ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/site_settings.cmake)
 
 # RTKLIB now lives in its own repository, vendored here as a submodule, so the
 # port can be contributed upstream independently. RTK_ROOT stays the repo root
@@ -62,6 +65,7 @@ set(RTK_SRCS
     ${RTK_ROOT}/pico/port/rover_cfg.c
     ${RTK_ROOT}/pico/port/ubx_cfg.c
     ${RTK_ROOT}/pico/port/lockloss.c
+    ${RTK_ROOT}/pico/port/nav_report.c
 )
 if(RTKPICO_RTCM3)
   list(APPEND RTK_SRCS ${RTKLIB_SRC}/rtcm.c ${RTKLIB_SRC}/rtcm3.c)
@@ -134,7 +138,45 @@ function(rtkpico_stack_guard target)
   target_compile_definitions(${target} PRIVATE PICO_USE_STACK_GUARDS=1)
 endfunction()
 
-# --- firmware ------------------------------------------------------------------
+# --- RTK GPS, as it flies --------------------------------------------------------
+# Corrections in and position out on the flight controller's GPS port. No radio:
+# nothing here may link the wireless driver or lwIP.
+add_executable(rtk_gps
+    ${RTK_ROOT}/pico/app/rtk_gps.c
+    ${RTK_ROOT}/pico/port/fc_link.c
+    ${RTK_ROOT}/pico/port/nmea_out.c
+)
+target_link_libraries(rtk_gps rtkpico)
+target_compile_definitions(rtk_gps PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000)
+if(DEFINED RTKPICO_GEOID_SEP)
+  target_compile_definitions(rtk_gps PRIVATE GEOID_SEP=${RTKPICO_GEOID_SEP})
+endif()
+pico_enable_stdio_usb(rtk_gps 1)
+pico_enable_stdio_uart(rtk_gps 0)
+rtkpico_configure(rtk_gps)
+rtkpico_stack_guard(rtk_gps)
+
+# --- stand-in flight controller, for the bench -----------------------------------
+if(HAVE_WIFI AND RTKPICO_NTRIP_HOST)
+  add_executable(fc_standin
+      ${RTK_ROOT}/pico/app/fc_standin.c
+      ${RTK_ROOT}/pico/port/fc_model.c
+      ${RTK_ROOT}/pico/port/ntrip_client.c
+  )
+  target_include_directories(fc_standin PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port)
+  target_link_libraries(fc_standin pico_stdlib hardware_uart hardware_irq
+      pico_cyw43_arch_lwip_threadsafe_background)
+  target_compile_definitions(fc_standin PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000)
+  site_settings(fc_standin)
+  pico_enable_stdio_usb(fc_standin 1)
+  pico_enable_stdio_uart(fc_standin 0)
+  pico_add_extra_outputs(fc_standin)
+elseif(HAVE_WIFI)
+  message(STATUS "fc_standin skipped: set RTKPICO_NTRIP_HOST in the environment")
+endif()
+
+# --- earlier all-in-one firmware -------------------------------------------------
+if(HAVE_WIFI)
 add_executable(drone-show-controller
     ${RTK_ROOT}/pico/app/main.c
     ${RTK_ROOT}/pico/port/ntrip_client.c
@@ -161,28 +203,19 @@ pico_enable_stdio_uart(drone-show-controller 0)   # UARTs carry GNSS data, not c
 # processing and NMEA output. Status output is best-effort by definition.
 target_compile_definitions(drone-show-controller PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000)
 
-# Per-site configuration without editing main.c, e.g.
-#   cmake -S pico -B build/pico -DRTKPICO_WIFI_SSID=other-net -DRTKPICO_NTRIP_HOST=10.0.0.5
-foreach(v WIFI_SSID WIFI_PASSWORD NTRIP_HOST NTRIP_MOUNT MAV_SERVER_HOST)
-  if(RTKPICO_${v})
-    target_compile_definitions(drone-show-controller PRIVATE ${v}="${RTKPICO_${v}}")
-  endif()
-endforeach()
+site_settings(drone-show-controller)
 foreach(v SHOW_LED_PIN SHOW_LED_COUNT SHOW_LED_BRIGHTNESS)
   if(DEFINED RTKPICO_${v})
     target_compile_definitions(drone-show-controller PRIVATE ${v}=${RTKPICO_${v}})
   endif()
 endforeach()
-if(RTKPICO_NTRIP_PORT)
-  target_compile_definitions(drone-show-controller PRIVATE NTRIP_PORT=${RTKPICO_NTRIP_PORT})
-endif()
 rtkpico_configure(drone-show-controller)
+endif()
 
 # --- Wi-Fi MAVLink bridge ------------------------------------------------------
 # Flight controller UART <-> UDP and nothing else: no RTK, no GPS injection.
 # The first stage of the light controller's firmware, on the same UART pins.
-# The Wi-Fi credentials are required, and the target is skipped without them.
-if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
+if(HAVE_WIFI)
   add_executable(wifi_bridge
       ${RTK_ROOT}/pico/app/wifi_bridge.c
       ${RTK_ROOT}/pico/port/mavlink_min.c
@@ -193,20 +226,17 @@ if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
   pico_enable_stdio_usb(wifi_bridge 1)
   pico_enable_stdio_uart(wifi_bridge 0)   # the UART is the flight controller link
   target_compile_definitions(wifi_bridge PRIVATE
-      PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
-      WIFI_SSID="${RTKPICO_WIFI_SSID}"
-      WIFI_PASSWORD="${RTKPICO_WIFI_PASSWORD}")
+      PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000)
+  site_settings(wifi_bridge)
   if(DEFINED LIGHT_TEST_DUTY_PCT)   # e.g. -DLIGHT_TEST_DUTY_PCT=50 for a brighter self-test
     target_compile_definitions(wifi_bridge PRIVATE LIGHT_TEST_DUTY_PCT=${LIGHT_TEST_DUTY_PCT})
   endif()
   pico_add_extra_outputs(wifi_bridge)
-else()
-  message(STATUS "wifi_bridge skipped: set RTKPICO_WIFI_SSID and RTKPICO_WIFI_PASSWORD")
 endif()
 
 # --- light bridge: the light controller's flight firmware -----------------------
 # MAVLink bridge + LED driver + web page. See "Light bridge" in README.md.
-if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
+if(HAVE_WIFI)
   # Embed web/light.html as a C array; editing the page re-runs CMake.
   set(LIGHT_PAGE ${RTK_ROOT}/pico/web/light.html)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LIGHT_PAGE})
@@ -267,9 +297,8 @@ if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD)
     target_compile_definitions(${name} PRIVATE
         LIGHT_BRIDGE_LWIP=1
         PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
-        LIGHT_FW_VERSION="${LIGHT_FW_VERSION}"
-        WIFI_SSID="${RTKPICO_WIFI_SSID}"
-        WIFI_PASSWORD="${RTKPICO_WIFI_PASSWORD}")
+        LIGHT_FW_VERSION="${LIGHT_FW_VERSION}")
+    site_settings(${name})
     if(LB_TBYB)
       target_compile_definitions(${name} PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
     endif()
@@ -326,6 +355,7 @@ rtkpico_stack_guard(test_target)
 # --- NTRIP connection bench ------------------------------------------------
 # Network only: no receiver, no engine, nothing that blocks. Isolates whether a
 # reconnect is the network or our own main loop starving the stack.
+if(HAVE_WIFI)
 add_executable(ntrip_bench
     ${RTK_ROOT}/pico/app/ntrip_bench.c
     ${RTK_ROOT}/pico/port/ntrip_client.c
@@ -335,11 +365,14 @@ target_include_directories(ntrip_bench PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROO
 pico_enable_stdio_usb(ntrip_bench 1)
 pico_enable_stdio_uart(ntrip_bench 0)
 pico_add_extra_outputs(ntrip_bench)
+site_settings(ntrip_bench)
+endif()
 
 # --- RTK relative-accuracy bench -------------------------------------------
 # Rover + NTRIP corrections, logging the base->rover baseline in ENU. Needs the
 # same lwIP background context as the firmware: the main loop sits inside
 # rtkpos() for tens of ms and would stall a polled stack.
+if(HAVE_WIFI)
 add_executable(rtk_bench
     ${RTK_ROOT}/pico/app/rtk_bench.c
     ${RTK_ROOT}/pico/port/ntrip_client.c
@@ -349,6 +382,8 @@ target_include_directories(rtk_bench PRIVATE ${RTK_ROOT}/pico/config)
 pico_enable_stdio_usb(rtk_bench 1)
 pico_enable_stdio_uart(rtk_bench 0)
 rtkpico_configure(rtk_bench)
+site_settings(rtk_bench)
+endif()
 
 # --- receiver bench --------------------------------------------------------
 # Talks to the rover over UART0 and reports what is actually arriving. Shares

@@ -58,12 +58,13 @@
 #include "light_modes.h"
 #include "wifi_mgr.h"
 #include "dhcp_srv.h"
+#include "site_config.h"   /* Wi-Fi and caster settings */
 #include <stdlib.h>
 
 /* The built-in network: the factory default, always tried after the
  * networks stored from the web page (see port/wifi_mgr.h). */
 #if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD)
-#error "Configure with -DRTKPICO_WIFI_SSID=... -DRTKPICO_WIFI_PASSWORD=..."
+#error "set RTKPICO_WIFI_SSID and RTKPICO_WIFI_PASSWORD in the environment"
 #endif
 /* Setup hotspot, started when no known network can be joined for 2 minutes. */
 #define AP_PASSWORD      "lightsetup"

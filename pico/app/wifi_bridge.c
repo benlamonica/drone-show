@@ -35,10 +35,11 @@
 #include "cyw43.h"
 
 #include "mavlink_min.h"
+#include "site_config.h"   /* Wi-Fi and caster settings */
 
 /* Set at configure time; see the wifi_bridge section of pico/README.md. */
 #if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD)
-#error "Configure with -DRTKPICO_WIFI_SSID=... -DRTKPICO_WIFI_PASSWORD=..."
+#error "set RTKPICO_WIFI_SSID and RTKPICO_WIFI_PASSWORD in the environment"
 #endif
 
 #define FC_UART          uart0

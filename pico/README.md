@@ -6,9 +6,9 @@ ArduPilot. The expensive part of RTK — carrier-phase ambiguity resolution —
 runs on the RP2350 instead of inside a ZED-F9P.
 
 ```
-   u-blox M8T ──UBX RXM-RAWX/SFRBX──▶ ┌──────────────┐
-                                      │  Pico 2 W    │──NMEA──▶ ArduPilot
-   base link ──RTCM3 or UBX─────────▶ │  RTKLIB RTK  │
+   u-blox M8T ──UBX RXM-RAWX/SFRBX──▶ ┌──────────────┐ ──NMEA──▶
+                                      │   RP2350     │           ArduPilot
+                                      │  RTKLIB RTK  │ ◀─RTCM3──
                                       └──────────────┘
 ```
 
@@ -29,7 +29,7 @@ is no configuration in which a single roving receiver produces an RTK fix.
 | RAM (`drone-show-controller`, incl. Wi-Fi + lwIP) | **263 KB of 520 KB** (51%) |
 | Flash | **547 KB of 4 MB** (13%) |
 | Accuracy (simulated, 1.2 km baseline) | 1.3 mm static / 8.0 mm kinematic, horizontal RMS over fixed epochs |
-| Correction link | NTRIP over Wi-Fi, verified end to end on hardware |
+| Correction link | RTCM3 from the flight controller's GPS port, checked against ArduPilot in simulation |
 
 ## Layout
 
@@ -62,6 +62,43 @@ cmake -S pico/test -B build/host && cmake --build build/host -j8
 Build options: `-DRTKPICO_ENABLE_GAL=ON|OFF`, `-DRTKPICO_ENABLE_GLO=ON|OFF`,
 `-DRTKPICO_RTCM3=ON|OFF`, `-DRTKPICO_COPY_TO_RAM=ON|OFF`.
 
+### Wi-Fi and caster passwords
+
+No password is written in this repository. Set them as environment variables
+before running `cmake -S`; `cmake/site_settings.cmake` lists them all.
+
+```bash
+export RTKPICO_WIFI_SSID='<network>'
+export RTKPICO_WIFI_PASSWORD='<password>'
+export RTKPICO_NTRIP_HOST='<caster IP>'
+export RTKPICO_NTRIP_MOUNT='<mountpoint>'
+export RTKPICO_NTRIP_USER='<user>'
+export RTKPICO_NTRIP_PASSWORD='<password>'
+```
+
+On a Mac the passwords can stay in the Keychain. Store each once (it asks for the
+password, so it stays out of the shell history):
+
+```bash
+security add-generic-password -a "$USER" -s drone-show-wifi -w
+security add-generic-password -a "$USER" -s drone-show-ntrip -w
+```
+
+and put this in `~/.zshrc`:
+
+```bash
+export RTKPICO_WIFI_PASSWORD="$(security find-generic-password -s drone-show-wifi -w)"
+export RTKPICO_NTRIP_PASSWORD="$(security find-generic-password -s drone-show-ntrip -w)"
+```
+
+After changing one, run the `cmake -S` command again. Without the Wi-Fi settings
+the firmware that needs a network is left out of the build.
+
+The compiled firmware contains the passwords in plain text, and so does the build
+directory. Never commit or share a `.uf2`, `.elf` or `.bin` built with them.
+Anyone holding a board can read them too, so give the show a Wi-Fi network of its
+own. `rtk_gps` contains none.
+
 ## Flashing and debugging
 
 The Raspberry Pi OpenOCD fork is required — upstream 0.12.0 has no RP2350
@@ -90,11 +127,66 @@ arm-none-eabi-gdb build/pico/drone-show-controller.elf -ex 'target extended-remo
 |---|---|---|
 | GP0 | UART0 TX | rover receiver (configuration at boot) |
 | GP1 | UART0 RX | rover receiver — UBX RXM-RAWX + RXM-SFRBX |
-| GP4 | UART1 TX | flight controller — NMEA |
-| Wi-Fi | in | base corrections — RTCM3 over NTRIP |
+| GP4 | UART1 TX | flight controller GPS port RX — NMEA, 115200 |
+| GP5 | UART1 RX | flight controller GPS port TX — RTCM3 corrections, 115200 |
 
-Set your surveyed base position in `BASE_ECEF` in `app/main.c`, or leave it
-zero and let the caster's RTCM 1005/1006 supply it.
+The base position comes from the RTCM 1005/1006 in the corrections.
+
+## RTK GPS firmware (`rtk_gps`)
+
+The firmware the drone flies. It has no radio code at all: corrections reach it
+only through the flight controller, and the position goes back on the same two
+wires.
+
+```
+ground ─Wi-Fi, MAVLink GPS_RTCM_DATA─▶ light controller ─MAVLink─▶ flight controller
+                                                           RTCM3 ▼        ▲ NMEA
+                                                             RTK GPS (this board)
+```
+
+On the flight controller:
+
+```
+SERIALn_PROTOCOL 5      # GPS, on the port this board is wired to
+SERIALn_BAUD     115
+GPS1_TYPE        5      # NMEA
+```
+
+`GPS1_TYPE 14` (MAVLink `GPS_INPUT`) does not work for this. ArduPilot passes
+corrections only to a GPS that owns a serial port, and that type has none.
+ArduPilot also passes nothing on before it has heard valid NMEA, and gives a GPS
+up after 4 s of silence, so the board sends empty sentences five times a second
+while it has no position. Velocity and accuracy go in `$PHD` sentences, which
+ArduPilot's NMEA driver reads.
+
+Status LED (GP25; a Pico 2 W shows nothing, because its LED is on the wireless
+chip, which stays off): 2 flashes a second = no corrections, 10 = corrections
+arriving but not fixed, on = fixed.
+
+### Bench: `fc_standin`
+
+A spare Pico 2 W takes the flight controller's place. It fetches the corrections
+from the caster over Wi-Fi, passes them on by ArduPilot's rules
+(`port/fc_model.h`: whole messages, dropped whole when the transmit buffer is
+full, nothing until the GPS has been heard), and prints the position it gets back
+on USB.
+
+| Stand-in | RTK board |
+|---|---|
+| GP4 | GP5 |
+| GP5 | GP4 |
+| GND | GND |
+
+```bash
+cmake --build build/pico -j8 --target rtk_gps fc_standin
+```
+
+### Testing
+
+`test_fclink` runs both ends of the wire on the computer. `tools/sitl_fclink.py`
+puts the board's software on the GPS port of a real ArduPilot build (SITL), sends
+the corrections as `GPS_RTCM_DATA`, and checks that ArduPilot ends up with an RTK
+fix in the right place.
 
 ## Wi-Fi MAVLink bridge (`wifi_bridge`)
 
@@ -110,11 +202,11 @@ bench supply limit. Configure with `-DLIGHT_TEST_DUTY_PCT=50` (the maximum) for 
 brighter test; then two strings can be on at once, so allow 1 A. On a bare Pico these GPIOs just toggle harmlessly; build
 with `-DLIGHT_TEST=0` to leave the test out. It does not follow show colours yet.
 
-The target is only built when the Wi-Fi network is given at configure time:
+The target is only built when the
+[Wi-Fi settings](#wi-fi-and-caster-passwords) are set:
 
 ```bash
-cmake -S pico -B build/pico -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release \
-      -DRTKPICO_WIFI_SSID=<network> -DRTKPICO_WIFI_PASSWORD=<password>
+cmake -S pico -B build/pico -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release
 cmake --build build/pico -j8 --target wifi_bridge
 picotool load -x build/pico/wifi_bridge.uf2 --ser <pico-serial> -f
 ```
@@ -399,7 +491,7 @@ If `RC_CHANNELS` stops (link lost), the mode keeps the switch's last position.
 ### Wi-Fi networks
 
 The network name and password given at build time
-(`-DRTKPICO_WIFI_SSID/PASSWORD`) are only the factory default. Each board keeps
+([Wi-Fi and caster passwords](#wi-fi-and-caster-passwords)) are only the factory default. Each board keeps
 up to three more networks in its settings sector. Firmware updates don't
 touch them. It tries them in order, then the built-in one. Each try gets 20 s;
 after a full round it waits 5 s and starts again. A dropped connection is
@@ -544,15 +636,9 @@ end with the board back on its previous version after about 17 s.
 ## Base corrections over Wi-Fi (NTRIP)
 
 Corrections come from `str2str` on a Raspberry Pi attached to the base
-receiver. Configure the link at the top of `app/main.c`:
-
-```c
-#define WIFI_SSID      "drone-show"
-#define WIFI_PASSWORD  "..."
-#define NTRIP_HOST     "192.168.4.122"
-#define NTRIP_PORT     2101
-#define NTRIP_MOUNT    "RTCM3"     /* must match str2str's mountpoint */
-```
+receiver. The address, mountpoint and login come from the environment: see
+[Wi-Fi and caster passwords](#wi-fi-and-caster-passwords). The mountpoint must
+match `str2str`'s.
 
 The client is deliberately tolerant of what answers on the far end, so the
 same firmware works against either of the usual `str2str` output modes:
@@ -859,6 +945,10 @@ Maverick coprocessor mnemonics (`cfstrd`/`cfldrd`); they are cp4 accesses and
 are correct.
 
 ## MAVLink bridge
+
+This is the earlier all-in-one firmware (`drone-show-controller`), with RTK,
+Wi-Fi and lights on one Pico. The drone uses `rtk_gps` and the light bridge
+instead.
 
 The same Wi-Fi link carries MAVLink between a ground station / show controller
 and the flight controller, and the RTK position reaches ArduPilot as
