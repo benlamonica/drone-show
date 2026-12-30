@@ -24,9 +24,10 @@
 
 #include "fc_model.h"
 #include "ntrip_client.h"
+#include "site_config.h"   /* Wi-Fi and caster settings */
 
 #if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD) || !defined(NTRIP_HOST)
-#error "configure with RTKPICO_WIFI_SSID, RTKPICO_WIFI_PASSWORD and RTKPICO_NTRIP_HOST"
+#error "set RTKPICO_WIFI_SSID, RTKPICO_WIFI_PASSWORD and RTKPICO_NTRIP_HOST in the environment"
 #endif
 #ifndef NTRIP_PORT
 #define NTRIP_PORT      2101

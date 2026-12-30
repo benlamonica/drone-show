@@ -62,6 +62,43 @@ cmake -S pico/test -B build/host && cmake --build build/host -j8
 Build options: `-DRTKPICO_ENABLE_GAL=ON|OFF`, `-DRTKPICO_ENABLE_GLO=ON|OFF`,
 `-DRTKPICO_RTCM3=ON|OFF`, `-DRTKPICO_COPY_TO_RAM=ON|OFF`.
 
+### Wi-Fi and caster passwords
+
+No password is written in this repository. Set them as environment variables
+before running `cmake -S`; `cmake/site_settings.cmake` lists them all.
+
+```bash
+export RTKPICO_WIFI_SSID='<network>'
+export RTKPICO_WIFI_PASSWORD='<password>'
+export RTKPICO_NTRIP_HOST='<caster IP>'
+export RTKPICO_NTRIP_MOUNT='<mountpoint>'
+export RTKPICO_NTRIP_USER='<user>'
+export RTKPICO_NTRIP_PASSWORD='<password>'
+```
+
+On a Mac the passwords can stay in the Keychain. Store each once (it asks for the
+password, so it stays out of the shell history):
+
+```bash
+security add-generic-password -a "$USER" -s drone-show-wifi -w
+security add-generic-password -a "$USER" -s drone-show-ntrip -w
+```
+
+and put this in `~/.zshrc`:
+
+```bash
+export RTKPICO_WIFI_PASSWORD="$(security find-generic-password -s drone-show-wifi -w)"
+export RTKPICO_NTRIP_PASSWORD="$(security find-generic-password -s drone-show-ntrip -w)"
+```
+
+After changing one, run the `cmake -S` command again. Without the Wi-Fi settings
+the firmware that needs a network is left out of the build.
+
+The compiled firmware contains the passwords in plain text, and so does the build
+directory. Never commit or share a `.uf2`, `.elf` or `.bin` built with them.
+Anyone holding a board can read them too, so give the show a Wi-Fi network of its
+own. `rtk_gps` contains none.
+
 ## Flashing and debugging
 
 The Raspberry Pi OpenOCD fork is required — upstream 0.12.0 has no RP2350
@@ -141,10 +178,6 @@ on USB.
 | GND | GND |
 
 ```bash
-cmake -S pico -B build/pico -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release \
-      -DRTKPICO_WIFI_SSID=<network> -DRTKPICO_WIFI_PASSWORD=<password> \
-      -DRTKPICO_NTRIP_HOST=<caster IP> -DRTKPICO_NTRIP_MOUNT=<mountpoint> \
-      -DRTKPICO_NTRIP_USER=<user> -DRTKPICO_NTRIP_PASSWORD=<password>
 cmake --build build/pico -j8 --target rtk_gps fc_standin
 ```
 
@@ -169,11 +202,11 @@ bench supply limit. Configure with `-DLIGHT_TEST_DUTY_PCT=50` (the maximum) for 
 brighter test; then two strings can be on at once, so allow 1 A. On a bare Pico these GPIOs just toggle harmlessly; build
 with `-DLIGHT_TEST=0` to leave the test out. It does not follow show colours yet.
 
-The target is only built when the Wi-Fi network is given at configure time:
+The target is only built when the
+[Wi-Fi settings](#wi-fi-and-caster-passwords) are set:
 
 ```bash
-cmake -S pico -B build/pico -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release \
-      -DRTKPICO_WIFI_SSID=<network> -DRTKPICO_WIFI_PASSWORD=<password>
+cmake -S pico -B build/pico -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release
 cmake --build build/pico -j8 --target wifi_bridge
 picotool load -x build/pico/wifi_bridge.uf2 --ser <pico-serial> -f
 ```
@@ -458,7 +491,7 @@ If `RC_CHANNELS` stops (link lost), the mode keeps the switch's last position.
 ### Wi-Fi networks
 
 The network name and password given at build time
-(`-DRTKPICO_WIFI_SSID/PASSWORD`) are only the factory default. Each board keeps
+([Wi-Fi and caster passwords](#wi-fi-and-caster-passwords)) are only the factory default. Each board keeps
 up to three more networks in its settings sector. Firmware updates don't
 touch them. It tries them in order, then the built-in one. Each try gets 20 s;
 after a full round it waits 5 s and starts again. A dropped connection is
@@ -603,15 +636,9 @@ end with the board back on its previous version after about 17 s.
 ## Base corrections over Wi-Fi (NTRIP)
 
 Corrections come from `str2str` on a Raspberry Pi attached to the base
-receiver. Configure the link at the top of `app/main.c`:
-
-```c
-#define WIFI_SSID      "drone-show"
-#define WIFI_PASSWORD  "..."
-#define NTRIP_HOST     "192.168.4.122"
-#define NTRIP_PORT     2101
-#define NTRIP_MOUNT    "RTCM3"     /* must match str2str's mountpoint */
-```
+receiver. The address, mountpoint and login come from the environment: see
+[Wi-Fi and caster passwords](#wi-fi-and-caster-passwords). The mountpoint must
+match `str2str`'s.
 
 The client is deliberately tolerant of what answers on the far end, so the
 same firmware works against either of the usual `str2str` output modes:

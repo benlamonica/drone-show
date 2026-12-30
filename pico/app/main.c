@@ -34,17 +34,10 @@
 #include "show_led.h"
 #include "led_strip.h"
 #include "rover_cfg.h"
+#include "site_config.h"   /* Wi-Fi and caster settings */
 
 /* --- base correction link -------------------------------------------------- */
-/* Overridable from the build system, e.g.
- *   cmake -DCMAKE_C_FLAGS='-DWIFI_SSID=\"other-net\"'
- * so a per-site or per-airframe image needs no source edit. */
-#ifndef WIFI_SSID
-#define WIFI_SSID       "drone-show"
-#endif
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD   "olympia-ratty-realises"
-#endif
+/* Defaults for what site_config.h does not set. */
 #ifndef NTRIP_HOST
 #define NTRIP_HOST      "192.168.4.122"   /* the Pi running str2str */
 #endif
@@ -100,8 +93,12 @@
 #ifndef SHOW_LED_TIMEOUT_MS
 #define SHOW_LED_TIMEOUT_MS 2000
 #endif
+#ifndef NTRIP_USER
 #define NTRIP_USER      ""                /* leave empty for no authentication */
+#endif
+#ifndef NTRIP_PASSWORD
 #define NTRIP_PASSWORD  ""
+#endif
 
 /* --- board wiring ---------------------------------------------------------- */
 #define ROVER_UART      uart0

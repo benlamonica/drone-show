@@ -43,17 +43,10 @@
 #include "ntrip_client.h"
 #include "lockloss.h"
 #include "rtklib.h"
+#include "site_config.h"   /* Wi-Fi and caster settings */
 
 /* --- site configuration ---------------------------------------------------
- * All overridable from the build, e.g.
- *   cmake -DCMAKE_C_FLAGS='-DNTRIP_HOST=\"192.168.50.89\"'
- * so a change of field needs no source edit. */
-#ifndef WIFI_SSID
-#define WIFI_SSID       "drone-show"
-#endif
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD   "olympia-ratty-realises"
-#endif
+ * Defaults for what site_config.h does not set. */
 /* ntrip_client.c uses ipaddr_aton(), so this must be a literal IP. */
 #ifndef NTRIP_HOST
 #define NTRIP_HOST      "192.168.50.89"
@@ -65,10 +58,10 @@
 #define NTRIP_MOUNT     "BASE1"
 #endif
 #ifndef NTRIP_USER
-#define NTRIP_USER      "rover"
+#define NTRIP_USER      ""
 #endif
 #ifndef NTRIP_PASSWORD
-#define NTRIP_PASSWORD  "changeme"
+#define NTRIP_PASSWORD  ""
 #endif
 
 /* Same wiring as the firmware; see app/main.c. */
