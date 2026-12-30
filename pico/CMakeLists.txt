@@ -5,7 +5,9 @@
 #   cmake --build build/pico -j8
 #
 # Produces:
-#   drone-show-controller.uf2      - the flight-controller GPS firmware
+#   rtk_gps.uf2      - the RTK GPS firmware: no radio, corrections by serial
+#   fc_standin.uf2   - bench stand-in for the flight controller (Wi-Fi)
+#   drone-show-controller.uf2 - earlier all-in-one: RTK, Wi-Fi and lights
 #   bench_target.uf2 - on-target performance benchmark
 #   test_target.uf2  - the host test-suite, run on the RP2350
 #-------------------------------------------------------------------------------
@@ -62,6 +64,7 @@ set(RTK_SRCS
     ${RTK_ROOT}/pico/port/rover_cfg.c
     ${RTK_ROOT}/pico/port/ubx_cfg.c
     ${RTK_ROOT}/pico/port/lockloss.c
+    ${RTK_ROOT}/pico/port/nav_report.c
 )
 if(RTKPICO_RTCM3)
   list(APPEND RTK_SRCS ${RTKLIB_SRC}/rtcm.c ${RTKLIB_SRC}/rtcm3.c)
@@ -134,7 +137,53 @@ function(rtkpico_stack_guard target)
   target_compile_definitions(${target} PRIVATE PICO_USE_STACK_GUARDS=1)
 endfunction()
 
-# --- firmware ------------------------------------------------------------------
+# --- RTK GPS, as it flies --------------------------------------------------------
+# Corrections in and position out on the flight controller's GPS port. No radio:
+# nothing here may link the wireless driver or lwIP.
+add_executable(rtk_gps
+    ${RTK_ROOT}/pico/app/rtk_gps.c
+    ${RTK_ROOT}/pico/port/fc_link.c
+    ${RTK_ROOT}/pico/port/nmea_out.c
+)
+target_link_libraries(rtk_gps rtkpico)
+target_compile_definitions(rtk_gps PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000)
+if(DEFINED RTKPICO_GEOID_SEP)
+  target_compile_definitions(rtk_gps PRIVATE GEOID_SEP=${RTKPICO_GEOID_SEP})
+endif()
+pico_enable_stdio_usb(rtk_gps 1)
+pico_enable_stdio_uart(rtk_gps 0)
+rtkpico_configure(rtk_gps)
+rtkpico_stack_guard(rtk_gps)
+
+# --- stand-in flight controller, for the bench -----------------------------------
+# Site settings come from the build and are never defaulted; the target is
+# skipped without them.
+if(RTKPICO_WIFI_SSID AND RTKPICO_WIFI_PASSWORD AND RTKPICO_NTRIP_HOST)
+  add_executable(fc_standin
+      ${RTK_ROOT}/pico/app/fc_standin.c
+      ${RTK_ROOT}/pico/port/fc_model.c
+      ${RTK_ROOT}/pico/port/ntrip_client.c
+  )
+  target_include_directories(fc_standin PRIVATE ${RTK_ROOT}/pico/config ${RTK_ROOT}/pico/port)
+  target_link_libraries(fc_standin pico_stdlib hardware_uart hardware_irq
+      pico_cyw43_arch_lwip_threadsafe_background)
+  target_compile_definitions(fc_standin PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000)
+  foreach(v WIFI_SSID WIFI_PASSWORD NTRIP_HOST NTRIP_MOUNT NTRIP_USER NTRIP_PASSWORD)
+    if(RTKPICO_${v})
+      target_compile_definitions(fc_standin PRIVATE ${v}="${RTKPICO_${v}}")
+    endif()
+  endforeach()
+  if(RTKPICO_NTRIP_PORT)
+    target_compile_definitions(fc_standin PRIVATE NTRIP_PORT=${RTKPICO_NTRIP_PORT})
+  endif()
+  pico_enable_stdio_usb(fc_standin 1)
+  pico_enable_stdio_uart(fc_standin 0)
+  pico_add_extra_outputs(fc_standin)
+else()
+  message(STATUS "fc_standin skipped: set RTKPICO_WIFI_SSID, RTKPICO_WIFI_PASSWORD and RTKPICO_NTRIP_HOST")
+endif()
+
+# --- earlier all-in-one firmware -------------------------------------------------
 add_executable(drone-show-controller
     ${RTK_ROOT}/pico/app/main.c
     ${RTK_ROOT}/pico/port/ntrip_client.c

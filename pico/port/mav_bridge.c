@@ -3,6 +3,7 @@
 *-----------------------------------------------------------------------------*/
 #include "mav_bridge.h"
 #include "mavlink_min.h"
+#include "nav_report.h"
 #include <string.h>
 #include <math.h>
 
@@ -176,22 +177,6 @@ void mavbridge_fc_byte(uint8_t b)
 
 /* --- RTK solution -> GPS_INPUT --------------------------------------------- */
 
-/* Rotate the ECEF position covariance into ENU and take per-axis sigmas. */
-static void enu_sigma(const sol_t *sol, const double *pos,
-                      double *sh, double *sv)
-{
-    double P[9], Q[9], E[9];
-    P[0] = sol->qr[0]; P[4] = sol->qr[1]; P[8] = sol->qr[2];
-    P[1] = P[3] = sol->qr[3];
-    P[5] = P[7] = sol->qr[4];
-    P[2] = P[6] = sol->qr[5];
-    xyz2enu(pos, E);
-    matmul("NN", 3, 3, 3, 1.0, E, P, 0.0, Q);
-    matmul("NT", 3, 3, 3, 1.0, Q, E, 0.0, P);
-    *sh = sqrt((P[0] > 0 ? P[0] : 0) + (P[4] > 0 ? P[4] : 0));
-    *sv = sqrt(P[8] > 0 ? P[8] : 0);
-}
-
 static uint8_t fix_type_of(int stat)
 {
     switch (stat) {
@@ -206,64 +191,46 @@ static uint8_t fix_type_of(int stat)
 
 bool mavbridge_send_gps_input(const rtk_t *rtk)
 {
-    const sol_t *sol = &rtk->sol;
+    nav_report_t r;
     mav_gps_input_t g;
     uint8_t pay[80], frame[MAVLINK_MAX_FRAME];
-    double pos[3], enu[3], azel[2 * MAXSAT], dop[4], sh, sv, tow;
-    int i, ns = 0, week;
+    double tow;
+    int week;
     uint16_t pl, fl;
 
-    if (sol->stat == SOLQ_NONE || sol->time.time == 0) return false;
+    if (!nav_report(&r, rtk, cfg_.geoid_sep)) return false;
 
     memset(&g, 0, sizeof(g));
-    tow = time2gpst(sol->time, &week);
+    tow = time2gpst(r.time, &week);
     g.time_week    = (uint16_t)week;
     g.time_week_ms = (uint32_t)(tow * 1000.0 + 0.5);
+    g.lat_e7  = (int32_t)(r.lat * 1e7);
+    g.lon_e7  = (int32_t)(r.lon * 1e7);
+    g.alt_msl = (float)r.alt_msl;
 
-    ecef2pos(sol->rr, pos);
-    g.lat_e7  = (int32_t)(pos[0] * R2D * 1e7);
-    g.lon_e7  = (int32_t)(pos[1] * R2D * 1e7);
-    g.alt_msl = (float)(pos[2] - cfg_.geoid_sep);
-
-    /* Real DOP from the geometry actually used, rather than a flattering
-     * constant: ArduPilot's arming checks look at HDOP. */
-    for (i = 0; i < MAXSAT && ns < MAXSAT; i++) {
-        if (!rtk->ssat[i].vs) continue;
-        azel[ns * 2]     = rtk->ssat[i].azel[0];
-        azel[ns * 2 + 1] = rtk->ssat[i].azel[1];
-        ns++;
-    }
-    if (ns >= 4) {
-        dops(ns, azel, rtk->opt.elmin, dop);
-        g.hdop = (float)dop[2];
-        g.vdop = (float)dop[3];
+    if (r.dop_valid) {
+        g.hdop = r.hdop;
+        g.vdop = r.vdop;
     } else {
         g.ignore_flags |= GPS_INPUT_IGNORE_HDOP | GPS_INPUT_IGNORE_VDOP;
     }
 
-    enu_sigma(sol, pos, &sh, &sv);
-    g.horiz_acc = (float)sh;
-    g.vert_acc  = (float)sv;
+    g.horiz_acc = sqrtf(r.sd_e * r.sd_e + r.sd_n * r.sd_n);
+    g.vert_acc  = r.sd_u;
 
-    /* Velocity comes from pntpos()'s Doppler solution: relpos() only
-     * overwrites rr[0..2], so rr[3..5] is this epoch's estimate. estvel() can
-     * leave it stale if it failed to converge, and feeding the EKF a wrong
-     * velocity is far worse than feeding it none -- so sanity-check the
-     * magnitude and drop the fields rather than guess. */
-    ecef2enu(pos, sol->rr + 3, enu);
-    if (norm(sol->rr + 3, 3) < 100.0) {
-        g.vn = (float)enu[1];
-        g.ve = (float)enu[0];
-        g.vd = (float)(-enu[2]);
-        g.speed_acc = 0.2f;              /* typical L1 Doppler, conservative */
+    if (r.vel_valid) {
+        g.vn = r.vn;
+        g.ve = r.ve;
+        g.vd = r.vd;
+        g.speed_acc = r.speed_acc;
     } else {
         g.ignore_flags |= GPS_INPUT_IGNORE_VEL_HORIZ | GPS_INPUT_IGNORE_VEL_VERT
                         | GPS_INPUT_IGNORE_SPEED_ACC;
     }
 
     g.gps_id   = cfg_.gps_id;
-    g.fix_type = fix_type_of(sol->stat);
-    g.sats     = sol->ns;
+    g.fix_type = fix_type_of(r.stat);
+    g.sats     = r.sats;
 
     pl = mav_build_gps_input(pay, &g);
     fl = mav_pack(&tx_, frame, MAVLINK_MSG_GPS_INPUT, MAVLINK_CRC_GPS_INPUT, pay, pl);

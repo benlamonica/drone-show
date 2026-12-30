@@ -6,9 +6,9 @@ ArduPilot. The expensive part of RTK — carrier-phase ambiguity resolution —
 runs on the RP2350 instead of inside a ZED-F9P.
 
 ```
-   u-blox M8T ──UBX RXM-RAWX/SFRBX──▶ ┌──────────────┐
-                                      │  Pico 2 W    │──NMEA──▶ ArduPilot
-   base link ──RTCM3 or UBX─────────▶ │  RTKLIB RTK  │
+   u-blox M8T ──UBX RXM-RAWX/SFRBX──▶ ┌──────────────┐ ──NMEA──▶
+                                      │   RP2350     │           ArduPilot
+                                      │  RTKLIB RTK  │ ◀─RTCM3──
                                       └──────────────┘
 ```
 
@@ -29,7 +29,7 @@ is no configuration in which a single roving receiver produces an RTK fix.
 | RAM (`drone-show-controller`, incl. Wi-Fi + lwIP) | **263 KB of 520 KB** (51%) |
 | Flash | **547 KB of 4 MB** (13%) |
 | Accuracy (simulated, 1.2 km baseline) | 1.3 mm static / 8.0 mm kinematic, horizontal RMS over fixed epochs |
-| Correction link | NTRIP over Wi-Fi, verified end to end on hardware |
+| Correction link | RTCM3 from the flight controller's GPS port, checked against ArduPilot in simulation |
 
 ## Layout
 
@@ -90,11 +90,70 @@ arm-none-eabi-gdb build/pico/drone-show-controller.elf -ex 'target extended-remo
 |---|---|---|
 | GP0 | UART0 TX | rover receiver (configuration at boot) |
 | GP1 | UART0 RX | rover receiver — UBX RXM-RAWX + RXM-SFRBX |
-| GP4 | UART1 TX | flight controller — NMEA |
-| Wi-Fi | in | base corrections — RTCM3 over NTRIP |
+| GP4 | UART1 TX | flight controller GPS port RX — NMEA, 115200 |
+| GP5 | UART1 RX | flight controller GPS port TX — RTCM3 corrections, 115200 |
 
-Set your surveyed base position in `BASE_ECEF` in `app/main.c`, or leave it
-zero and let the caster's RTCM 1005/1006 supply it.
+The base position comes from the RTCM 1005/1006 in the corrections.
+
+## RTK GPS firmware (`rtk_gps`)
+
+The firmware the drone flies. It has no radio code at all: corrections reach it
+only through the flight controller, and the position goes back on the same two
+wires.
+
+```
+ground ─Wi-Fi, MAVLink GPS_RTCM_DATA─▶ light controller ─MAVLink─▶ flight controller
+                                                           RTCM3 ▼        ▲ NMEA
+                                                             RTK GPS (this board)
+```
+
+On the flight controller:
+
+```
+SERIALn_PROTOCOL 5      # GPS, on the port this board is wired to
+SERIALn_BAUD     115
+GPS1_TYPE        5      # NMEA
+```
+
+`GPS1_TYPE 14` (MAVLink `GPS_INPUT`) does not work for this. ArduPilot passes
+corrections only to a GPS that owns a serial port, and that type has none.
+ArduPilot also passes nothing on before it has heard valid NMEA, and gives a GPS
+up after 4 s of silence, so the board sends empty sentences five times a second
+while it has no position. Velocity and accuracy go in `$PHD` sentences, which
+ArduPilot's NMEA driver reads.
+
+Status LED (GP25; a Pico 2 W shows nothing, because its LED is on the wireless
+chip, which stays off): 2 flashes a second = no corrections, 10 = corrections
+arriving but not fixed, on = fixed.
+
+### Bench: `fc_standin`
+
+A spare Pico 2 W takes the flight controller's place. It fetches the corrections
+from the caster over Wi-Fi, passes them on by ArduPilot's rules
+(`port/fc_model.h`: whole messages, dropped whole when the transmit buffer is
+full, nothing until the GPS has been heard), and prints the position it gets back
+on USB.
+
+| Stand-in | RTK board |
+|---|---|
+| GP4 | GP5 |
+| GP5 | GP4 |
+| GND | GND |
+
+```bash
+cmake -S pico -B build/pico -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release \
+      -DRTKPICO_WIFI_SSID=<network> -DRTKPICO_WIFI_PASSWORD=<password> \
+      -DRTKPICO_NTRIP_HOST=<caster IP> -DRTKPICO_NTRIP_MOUNT=<mountpoint> \
+      -DRTKPICO_NTRIP_USER=<user> -DRTKPICO_NTRIP_PASSWORD=<password>
+cmake --build build/pico -j8 --target rtk_gps fc_standin
+```
+
+### Testing
+
+`test_fclink` runs both ends of the wire on the computer. `tools/sitl_fclink.py`
+puts the board's software on the GPS port of a real ArduPilot build (SITL), sends
+the corrections as `GPS_RTCM_DATA`, and checks that ArduPilot ends up with an RTK
+fix in the right place.
 
 ## Wi-Fi MAVLink bridge (`wifi_bridge`)
 
@@ -859,6 +918,10 @@ Maverick coprocessor mnemonics (`cfstrd`/`cfldrd`); they are cp4 accesses and
 are correct.
 
 ## MAVLink bridge
+
+This is the earlier all-in-one firmware (`drone-show-controller`), with RTK,
+Wi-Fi and lights on one Pico. The drone uses `rtk_gps` and the light bridge
+instead.
 
 The same Wi-Fi link carries MAVLink between a ground station / show controller
 and the flight controller, and the RTK position reaches ArduPilot as

@@ -1,5 +1,7 @@
 /*------------------------------------------------------------------------------
-* main.c : RTK GPS firmware for Raspberry Pi Pico 2 W (RP2350)
+* main.c : earlier all-in-one firmware for Raspberry Pi Pico 2 W (RP2350)
+*
+* The drone flies app/rtk_gps.c instead: no radio, corrections by serial.
 *
 * Sits between a raw-capable u-blox receiver and an ArduPilot flight
 * controller, replacing the receiver's own position output with an RTK
